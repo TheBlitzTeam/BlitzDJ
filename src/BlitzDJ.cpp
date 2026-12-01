@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <iterator>
+#include <random>
 
 namespace blitzdj
 {
@@ -67,10 +69,15 @@ namespace blitzdj
         stop();
         spotify_.logout();
         ai_.clearHistory();
+        ai_.setSeedArtists({});
+        seeded_.store(false);
 
         Lock lock(stateMutex_);
         lastQueuedTrackId_.clear();
         lastObservedTrackId_.clear();
+        currentArtist_.clear();
+        pools_.clear();
+        nextAttemptAt_ = {};
     }
 
     bool BlitzDJ::start()
@@ -91,6 +98,8 @@ namespace blitzdj
             setError(spotify_.getLastError());
             return false;
         }
+
+        seedFromAccount();
 
         if (autoDJEnabled_.load() && config_.initialQueueSize > 0)
         {
@@ -139,7 +148,8 @@ namespace blitzdj
         {
             update();
 
-            const int interval = std::max(250, config_.updateIntervalMs);
+            const int requested = nextDelayMs_.load();
+            const int interval = std::max(250, requested > 0 ? requested : config_.updateIntervalMs);
 
             std::unique_lock<std::mutex> lock(workerMutex_);
             wakeup_.wait_for(lock, std::chrono::milliseconds(interval), [this]
@@ -153,14 +163,51 @@ namespace blitzdj
     {
         if (!autoDJEnabled_.load() || !spotify_.isAuthenticated())
         {
+            nextDelayMs_.store(0);
             return;
+        }
+
+        if (spotify_.isRateLimited())
+        {
+            nextDelayMs_.store(std::max(config_.updateIntervalMs, config_.maxIdleIntervalMs));
+            return;
+        }
+
+        if (!seeded_.load())
+        {
+            seedFromAccount();
         }
 
         updateAutoDJ();
     }
 
+    void BlitzDJ::seedFromAccount()
+    {
+        if (seeded_.exchange(true) || !config_.useListeningHistory || !spotify_.isAuthenticated())
+        {
+            return;
+        }
+
+        const auto artists = spotify_.getTopArtistNames(20);
+
+        if (!artists.empty())
+        {
+            ai_.setSeedArtists(artists);
+        }
+
+        const auto recent = spotify_.getRecentlyPlayed(30);
+
+        for (auto it = recent.rbegin(); it != recent.rend(); ++it)
+        {
+            ai_.recordPlayed(*it);
+        }
+    }
+
     bool BlitzDJ::updateAutoDJ()
     {
+        const int baseInterval = std::max(250, config_.updateIntervalMs);
+        nextDelayMs_.store(baseInterval);
+
         const auto playback = spotify_.getPlayback();
 
         if (!playback)
@@ -179,6 +226,9 @@ namespace blitzdj
 
         if (remainingMs > config_.queueThresholdMs)
         {
+            const int untilThreshold = remainingMs - config_.queueThresholdMs;
+            const int maxInterval = std::max(baseInterval, config_.maxIdleIntervalMs);
+            nextDelayMs_.store(std::clamp(untilThreshold, baseInterval, maxInterval));
             return true;
         }
 
@@ -189,15 +239,24 @@ namespace blitzdj
             {
                 return true;
             }
+
+            if (std::chrono::steady_clock::now() < nextAttemptAt_)
+            {
+                return false;
+            }
         }
 
         if (!queueNextRecommendedTrack())
         {
+            Lock lock(stateMutex_);
+            nextAttemptAt_ = std::chrono::steady_clock::now() +
+                std::chrono::milliseconds(std::max(0, config_.failureBackoffMs));
             return false;
         }
 
         Lock lock(stateMutex_);
         lastQueuedTrackId_ = playback->track.id;
+        nextAttemptAt_ = {};
         return true;
     }
 
@@ -218,6 +277,16 @@ namespace blitzdj
 
             lastObservedTrackId_ = playback.track.id;
             lastQueuedTrackId_.clear();
+            nextAttemptAt_ = {};
+
+            if (!playback.track.artists.empty())
+            {
+                currentArtist_ = playback.track.artists.front();
+            }
+            else
+            {
+                currentArtist_ = playback.track.artist.substr(0, playback.track.artist.find(", "));
+            }
         }
 
         ai_.recordPlayed(playback.track);
@@ -280,21 +349,170 @@ namespace blitzdj
         return candidates;
     }
 
-    bool BlitzDJ::queueNextRecommendedTrack()
+    std::string BlitzDJ::artistQuery(const std::string& artist)
     {
-        const auto candidates = fetchCandidates(getSearchQuery(), config_.searchLimit);
+        std::string name;
 
-        if (candidates.empty())
+        for (char c : artist)
         {
-            setError("No tracks were found for the AutoDJ search.");
-            return false;
+            if (c != '"')
+            {
+                name.push_back(c);
+            }
         }
 
-        const auto selected = ai_.selectTracks(candidates, 1);
+        return "artist:\"" + name + "\"";
+    }
+
+    std::string BlitzDJ::pickQuery()
+    {
+        const auto favorites = ai_.getFavoriteArtists();
+        const auto seeds = ai_.getSeedArtists();
+
+        Lock lock(stateMutex_);
+
+        const std::string base = config_.searchQuery;
+        const std::string current = config_.followCurrentArtist ? currentArtist_ : std::string();
+
+        if (current.empty() && favorites.empty() && seeds.empty())
+        {
+            return base;
+        }
+
+        std::bernoulli_distribution useArtist(std::clamp(config_.artistMix, 0.0, 1.0));
+
+        if (!useArtist(random_))
+        {
+            return base;
+        }
+
+        std::vector<std::pair<double, const std::vector<std::string>*>> sources;
+        const std::vector<std::string> currentList = current.empty() ? std::vector<std::string>() : std::vector<std::string>{current};
+
+        if (!currentList.empty())
+        {
+            sources.emplace_back(0.6, &currentList);
+        }
+
+        if (!favorites.empty())
+        {
+            sources.emplace_back(0.25, &favorites);
+        }
+
+        if (!seeds.empty())
+        {
+            sources.emplace_back(0.15, &seeds);
+        }
+
+        std::vector<double> weights;
+
+        for (const auto& source : sources)
+        {
+            weights.push_back(source.first);
+        }
+
+        std::discrete_distribution<std::size_t> pickSource(weights.begin(), weights.end());
+        const auto& list = *sources[pickSource(random_)].second;
+
+        std::uniform_int_distribution<std::size_t> pickArtist(0, list.size() - 1);
+        return artistQuery(list[pickArtist(random_)]);
+    }
+
+    std::vector<SpotifyTrack> BlitzDJ::candidatesFor(const std::string& query, int limit, bool fresh, bool& fetched)
+    {
+        const auto now = std::chrono::steady_clock::now();
+        fetched = false;
+
+        if (!fresh)
+        {
+            Lock lock(stateMutex_);
+            const auto found = pools_.find(query);
+
+            if (found != pools_.end() && now < found->second.expiresAt && !found->second.tracks.empty())
+            {
+                return found->second.tracks;
+            }
+        }
+
+        auto tracks = fetchCandidates(query, limit);
+        fetched = true;
+
+        Lock lock(stateMutex_);
+
+        for (auto it = pools_.begin(); it != pools_.end();)
+        {
+            it = now >= it->second.expiresAt ? pools_.erase(it) : std::next(it);
+        }
+
+        if (pools_.size() >= 16)
+        {
+            pools_.clear();
+        }
+
+        if (!tracks.empty())
+        {
+            auto& pool = pools_[query];
+            pool.tracks = tracks;
+            pool.expiresAt = now + std::chrono::milliseconds(std::max(0, config_.candidateCacheMs));
+        }
+
+        return tracks;
+    }
+
+    void BlitzDJ::syncSpotifyQueue()
+    {
+        for (const auto& track : spotify_.getQueueTracks())
+        {
+            ai_.markQueued(track);
+        }
+    }
+
+    std::vector<SpotifyTrack> BlitzDJ::selectFromQueries(std::size_t count, int limit)
+    {
+        syncSpotifyQueue();
+
+        const auto base = getSearchQuery();
+        const auto first = pickQuery();
+
+        std::vector<std::string> queries{first};
+
+        if (first != base)
+        {
+            queries.push_back(base);
+        }
+
+        for (const auto& query : queries)
+        {
+            bool fetched = false;
+            auto selected = ai_.selectTracks(candidatesFor(query, limit, false, fetched), count);
+
+            if (selected.empty() && !fetched)
+            {
+                selected = ai_.selectTracks(candidatesFor(query, limit, true, fetched), count);
+            }
+
+            if (!selected.empty())
+            {
+                return selected;
+            }
+
+            if (spotify_.isRateLimited())
+            {
+                break;
+            }
+        }
+
+        return {};
+    }
+
+    bool BlitzDJ::queueNextRecommendedTrack()
+    {
+        const auto selected = selectFromQueries(1, config_.searchLimit);
 
         if (selected.empty())
         {
-            setError("Every candidate track was played recently.");
+            const auto spotifyError = spotify_.getLastError();
+            setError(spotifyError.empty() ? "No new tracks were found for the AutoDJ search." : spotifyError);
             return false;
         }
 
@@ -317,7 +535,7 @@ namespace blitzdj
         }
 
         const int limit = std::max(config_.searchLimit, static_cast<int>(count) * 3);
-        const auto selected = ai_.selectTracks(fetchCandidates(getSearchQuery(), limit), count);
+        const auto selected = selectFromQueries(count, limit);
 
         if (selected.empty())
         {
@@ -402,6 +620,7 @@ namespace blitzdj
         Lock lock(stateMutex_);
         config_.searchQuery = query;
         lastQueuedTrackId_.clear();
+        nextAttemptAt_ = {};
     }
 
     std::string BlitzDJ::getSearchQuery() const
@@ -434,7 +653,8 @@ namespace blitzdj
     std::vector<SpotifyTrack> BlitzDJ::recommend(const std::string& query, std::size_t count)
     {
         const int limit = std::max(config_.searchLimit, static_cast<int>(count) * 3);
-        return ai_.selectTracks(fetchCandidates(query, limit), count);
+        bool fetched = false;
+        return ai_.selectTracks(candidatesFor(query, limit, false, fetched), count);
     }
 
     std::optional<SpotifyPlayback> BlitzDJ::getPlayback()

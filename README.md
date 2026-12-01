@@ -8,7 +8,11 @@ BlitzDJ is a C++17 core with a desktop app (and a terminal app), a native Androi
 
 - Automatic Spotify login with OAuth PKCE (no client secret needed) and saved sessions
 - AutoDJ that queues new tracks before the current one ends
-- Ranking based on favorite artists, artist diversity and recent history
+- AutoDJ mixes the search query with the current artist, favorite artists and your top Spotify artists
+- Ranking based on favorite artists, top artists, artist diversity and recent history
+- Skips other versions of songs already played (remasters, live, feat.) and tracks already in the Spotify queue
+- Candidate cache, adaptive polling and Retry-After handling to stay under Spotify rate limits
+- Recovers from stale or inactive Spotify Connect devices automatically
 - Playback controls, search, devices and volume
 - Automatic token refresh and retries for rate limits and network errors
 - Desktop app with the same design as Android (Dear ImGui + GLFW): album art, colors from the cover, AutoDJ, search and speakers
@@ -33,6 +37,10 @@ BlitzDJ is a C++17 core with a desktop app (and a terminal app), a native Androi
    - Desktop: `http://127.0.0.1:8888/callback`
    - Android and iOS: `blitzdj://callback`
 3. Copy the Client ID.
+
+BlitzDJ only uses endpoints that are still available to Development Mode apps after the February 2026 Web API changes (search is limited to 10 results per page). Development Mode needs Spotify Premium and allows up to five users added in User Management.
+
+BlitzDJ asks for `user-top-read` and `user-read-recently-played` to personalize AutoDJ. Sessions created before these scopes were added keep working, but log out and log in again to enable top artists and listening history.
 
 ## Desktop
 

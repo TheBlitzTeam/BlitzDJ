@@ -86,6 +86,104 @@ namespace blitzdj
         return result;
     }
 
+    std::vector<std::string> BlitzAI::trackArtists(const SpotifyTrack& track)
+    {
+        if (track.artists.empty())
+        {
+            return splitArtists(track.artist);
+        }
+
+        std::vector<std::string> result;
+
+        for (const auto& artist : track.artists)
+        {
+            auto name = normalize(artist);
+
+            if (!name.empty())
+            {
+                result.push_back(std::move(name));
+            }
+        }
+
+        return result;
+    }
+
+    std::string BlitzAI::songKey(const SpotifyTrack& track)
+    {
+        std::string title = normalize(track.name);
+
+        for (const char* marker : {" - ", " (", " [", " feat.", " ft."})
+        {
+            const auto found = title.find(marker);
+
+            if (found != std::string::npos && found > 0)
+            {
+                title = title.substr(0, found);
+            }
+        }
+
+        title = normalize(title);
+
+        if (title.empty())
+        {
+            return {};
+        }
+
+        const auto artists = trackArtists(track);
+        return title + "|" + (artists.empty() ? std::string() : artists.front());
+    }
+
+    void BlitzAI::addSongUnlocked(const std::string& key)
+    {
+        if (!key.empty())
+        {
+            ++recentSongCounts_[key];
+        }
+    }
+
+    void BlitzAI::removeSongUnlocked(const std::string& key)
+    {
+        auto found = recentSongCounts_.find(key);
+
+        if (found == recentSongCounts_.end())
+        {
+            return;
+        }
+
+        if (found->second <= 1)
+        {
+            recentSongCounts_.erase(found);
+        }
+        else
+        {
+            --found->second;
+        }
+    }
+
+    void BlitzAI::setSeedArtists(const std::vector<std::string>& artists)
+    {
+        Lock lock(mutex_);
+        seedArtists_.clear();
+
+        for (const auto& artist : artists)
+        {
+            auto name = normalize(artist);
+
+            if (!name.empty())
+            {
+                seedArtists_.insert(std::move(name));
+            }
+        }
+    }
+
+    std::vector<std::string> BlitzAI::getSeedArtists() const
+    {
+        Lock lock(mutex_);
+        std::vector<std::string> result(seedArtists_.begin(), seedArtists_.end());
+        std::sort(result.begin(), result.end());
+        return result;
+    }
+
     void BlitzAI::setFavoriteArtists(const std::vector<std::string>& artists)
     {
         Lock lock(mutex_);
@@ -172,6 +270,8 @@ namespace blitzdj
     {
         while (history_.size() > config_.historyLimit)
         {
+            removeSongUnlocked(songKey(history_.front()));
+
             auto found = recentTrackCounts_.find(history_.front().id);
 
             if (found != recentTrackCounts_.end())
@@ -191,7 +291,14 @@ namespace blitzdj
 
         while (queuedOrder_.size() > config_.historyLimit)
         {
-            queuedTracks_.erase(queuedOrder_.front());
+            auto found = queuedTracks_.find(queuedOrder_.front());
+
+            if (found != queuedTracks_.end())
+            {
+                removeSongUnlocked(found->second);
+                queuedTracks_.erase(found);
+            }
+
             queuedOrder_.pop_front();
         }
     }
@@ -207,9 +314,15 @@ namespace blitzdj
 
         history_.push_back(track);
         ++recentTrackCounts_[track.id];
+        addSongUnlocked(songKey(track));
 
-        if (queuedTracks_.erase(track.id) != 0)
+        auto queued = queuedTracks_.find(track.id);
+
+        if (queued != queuedTracks_.end())
         {
+            removeSongUnlocked(queued->second);
+            queuedTracks_.erase(queued);
+
             queuedOrder_.erase(
                 std::remove(queuedOrder_.begin(), queuedOrder_.end(), track.id),
                 queuedOrder_.end()
@@ -219,21 +332,25 @@ namespace blitzdj
         trimHistoryUnlocked();
     }
 
-    void BlitzAI::markQueuedUnlocked(const std::string& trackId)
+    void BlitzAI::markQueuedUnlocked(const SpotifyTrack& track)
     {
-        if (trackId.empty() || !queuedTracks_.insert(trackId).second)
+        if (track.id.empty() || queuedTracks_.count(track.id) != 0)
         {
             return;
         }
 
-        queuedOrder_.push_back(trackId);
+        const auto key = songKey(track);
+
+        queuedTracks_.emplace(track.id, key);
+        addSongUnlocked(key);
+        queuedOrder_.push_back(track.id);
         trimHistoryUnlocked();
     }
 
     void BlitzAI::markQueued(const SpotifyTrack& track)
     {
         Lock lock(mutex_);
-        markQueuedUnlocked(track.id);
+        markQueuedUnlocked(track);
     }
 
     void BlitzAI::clearHistory()
@@ -241,6 +358,7 @@ namespace blitzdj
         Lock lock(mutex_);
         history_.clear();
         recentTrackCounts_.clear();
+        recentSongCounts_.clear();
         queuedOrder_.clear();
         queuedTracks_.clear();
     }
@@ -257,10 +375,15 @@ namespace blitzdj
         return queuedTracks_.count(trackId) != 0;
     }
 
-    bool BlitzAI::isRecentUnlocked(const std::string& trackId) const
+    bool BlitzAI::isRecentUnlocked(const SpotifyTrack& track) const
     {
-        return recentTrackCounts_.count(trackId) != 0 ||
-            queuedTracks_.count(trackId) != 0;
+        if (recentTrackCounts_.count(track.id) != 0 || queuedTracks_.count(track.id) != 0)
+        {
+            return true;
+        }
+
+        const auto key = songKey(track);
+        return !key.empty() && recentSongCounts_.count(key) != 0;
     }
 
     bool BlitzAI::isEligibleUnlocked(const SpotifyTrack& track) const
@@ -275,7 +398,7 @@ namespace blitzdj
             return false;
         }
 
-        if (config_.avoidRepeats && isRecentUnlocked(track.id))
+        if (config_.avoidRepeats && isRecentUnlocked(track))
         {
             return false;
         }
@@ -295,7 +418,7 @@ namespace blitzdj
             score += config_.favoriteTrackWeight;
         }
 
-        const auto artists = splitArtists(track.artist);
+        const auto artists = trackArtists(track);
 
         const bool favoriteArtist = std::any_of(artists.begin(), artists.end(),
             [this](const std::string& artist)
@@ -306,6 +429,19 @@ namespace blitzdj
         if (favoriteArtist)
         {
             score += config_.favoriteArtistWeight;
+        }
+        else
+        {
+            const bool seedArtist = std::any_of(artists.begin(), artists.end(),
+                [this](const std::string& artist)
+                {
+                    return seedArtists_.count(artist) != 0;
+                });
+
+            if (seedArtist)
+            {
+                score += config_.seedArtistWeight;
+            }
         }
 
         const bool repeatedArtist = std::any_of(artists.begin(), artists.end(),
@@ -325,7 +461,7 @@ namespace blitzdj
             score += 1.0 / (1.0 + minutes);
         }
 
-        if (isRecentUnlocked(track.id))
+        if (isRecentUnlocked(track))
         {
             score -= 4.0;
         }
@@ -351,6 +487,7 @@ namespace blitzdj
     {
         std::vector<std::pair<double, SpotifyTrack>> scored;
         std::unordered_set<std::string> seen;
+        std::unordered_set<std::string> seenSongs;
 
         for (const auto& track : candidates)
         {
@@ -360,6 +497,13 @@ namespace blitzdj
             }
 
             if (!isEligibleUnlocked(track) || !seen.insert(track.id).second)
+            {
+                continue;
+            }
+
+            const auto key = songKey(track);
+
+            if (!key.empty() && !seenSongs.insert(key).second)
             {
                 continue;
             }
@@ -433,7 +577,7 @@ namespace blitzdj
             SpotifyTrack chosen = std::move(pool[bestIndex]);
             pool.erase(pool.begin() + static_cast<std::ptrdiff_t>(bestIndex));
 
-            for (auto& artist : splitArtists(chosen.artist))
+            for (auto& artist : trackArtists(chosen))
             {
                 selectedArtists.insert(std::move(artist));
             }

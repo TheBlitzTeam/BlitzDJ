@@ -169,6 +169,49 @@ namespace blitzdj
         {
             return uri.rfind("spotify:track:", 0) == 0;
         }
+
+        bool isNoActiveDevice(const SpotifyResponse& response)
+        {
+            if (response.success)
+            {
+                return false;
+            }
+
+            if (getString(objectAt(response.data, "error"), "reason") == "NO_ACTIVE_DEVICE")
+            {
+                return true;
+            }
+
+            return response.statusCode == 404;
+        }
+
+        std::string lowercase(std::string value)
+        {
+            std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return value;
+        }
+
+        int deviceRank(const SpotifyDevice& device)
+        {
+            if (device.active)
+            {
+                return 0;
+            }
+
+            const auto type = lowercase(device.type);
+
+            if (type == "smartphone")
+            {
+                return 1;
+            }
+
+            if (type == "computer")
+            {
+                return 2;
+            }
+
+            return 3;
+        }
     }
 
     BlitzSpotify::BlitzSpotify(const std::string& clientId, const std::string& redirectUri)
@@ -269,6 +312,8 @@ namespace blitzdj
         const auto tokenType = getString(data, "token_type");
         tokens_.tokenType = tokenType.empty() ? "Bearer" : tokenType;
 
+        tokens_.scope = getString(data, "scope");
+
         tokens_.expiresAt = std::chrono::system_clock::time_point(
             std::chrono::seconds(getInt64(data, "expires_at"))
         );
@@ -308,6 +353,7 @@ namespace blitzdj
             {"access_token", tokens_.accessToken},
             {"refresh_token", tokens_.refreshToken},
             {"token_type", tokens_.tokenType},
+            {"scope", tokens_.scope},
             {"expires_at", std::chrono::duration_cast<std::chrono::seconds>(
                 tokens_.expiresAt.time_since_epoch()).count()},
             {"device_id", deviceId_}
@@ -417,9 +463,7 @@ namespace blitzdj
         const auto digest = crypto::sha256(codeVerifier_);
         const auto challenge = crypto::base64Url(digest.data(), digest.size());
 
-        const std::string scopes =
-            "user-read-private user-read-playback-state "
-            "user-read-currently-playing user-modify-playback-state";
+        const std::string scopes = requiredScopes();
 
         saveSession();
 
@@ -429,6 +473,31 @@ namespace blitzdj
             "&scope=" + urlEncode(scopes) +
             "&state=" + urlEncode(oauthState_) +
             "&code_challenge_method=S256&code_challenge=" + challenge;
+    }
+
+    const char* BlitzSpotify::requiredScopes()
+    {
+        return "user-read-private user-read-playback-state "
+            "user-read-currently-playing user-modify-playback-state "
+            "user-top-read user-read-recently-played";
+    }
+
+    bool BlitzSpotify::hasScope(const std::string& scope) const
+    {
+        Lock lock(mutex_);
+
+        std::istringstream stream(tokens_.scope);
+        std::string granted;
+
+        while (stream >> granted)
+        {
+            if (granted == scope)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     SpotifyResponse BlitzSpotify::finishResponse(const HttpResponse& response, const std::string& context)
@@ -469,16 +538,26 @@ namespace blitzdj
             message = statusError(response.statusCode, context);
         }
 
-        const std::string lowerBody = [&response]
-        {
-            std::string value = response.body;
-            std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            return value;
-        }();
+        const std::string lowerBody = lowercase(response.body);
 
         if (message.empty() && lowerBody.find("may not be registered") != std::string::npos)
         {
             message = "This Spotify account is not allowed to use this app. Add its e-mail in User Management of your app in the Spotify Dashboard, or log in with the account that created the app.";
+        }
+
+        if (message.empty() && lowerBody.find("restriction violated") != std::string::npos)
+        {
+            message = "Spotify does not allow this action right now, for example during an ad or when the player is already in that state.";
+        }
+
+        if (message.empty() && lowerBody.find("insufficient client scope") != std::string::npos)
+        {
+            message = "This Spotify session is missing a permission. Log out and log in again.";
+        }
+
+        if (message.empty() && response.statusCode == 429 && response.retryAfterSeconds > 0)
+        {
+            message = "Too many requests to Spotify. Wait " + std::to_string(response.retryAfterSeconds) + " seconds and try again.";
         }
 
         if (message.empty())
@@ -587,6 +666,13 @@ namespace blitzdj
         if (!type.empty())
         {
             tokens_.tokenType = type;
+        }
+
+        const auto scope = getString(response, "scope");
+
+        if (!scope.empty())
+        {
+            tokens_.scope = scope;
         }
 
         const int seconds = std::max(61, getInt(response, "expires_in", 3600));
@@ -790,6 +876,19 @@ namespace blitzdj
     {
         Lock lock(mutex_);
 
+        const auto now = std::chrono::steady_clock::now();
+
+        if (now < rateLimitedUntil_)
+        {
+            const auto wait = std::chrono::duration_cast<std::chrono::seconds>(rateLimitedUntil_ - now).count() + 1;
+
+            SpotifyResponse result;
+            result.statusCode = 429;
+            result.error = "Too many requests to Spotify. Wait " + std::to_string(wait) + " seconds and try again.";
+            setError(result.error, 429);
+            return result;
+        }
+
         if (!initialize() || !ensureValidToken())
         {
             SpotifyResponse result;
@@ -841,17 +940,31 @@ namespace blitzdj
                 continue;
             }
 
-            const bool transient = response.statusCode == 429 ||
-                (idempotent && (!response.error.empty() || response.statusCode >= 500));
+            if (response.statusCode == 429)
+            {
+                const int wait = std::max(1, response.retryAfterSeconds);
+
+                rateLimitedUntil_ = std::chrono::steady_clock::now() + std::chrono::seconds(wait);
+
+                if (wait > MAX_INLINE_RETRY_SECONDS || attempt >= MAX_ATTEMPTS)
+                {
+                    break;
+                }
+
+                std::this_thread::sleep_for(std::chrono::seconds(wait));
+                rateLimitedUntil_ = {};
+                continue;
+            }
+
+            const bool transient = idempotent &&
+                (!response.error.empty() || response.statusCode >= 500);
 
             if (!transient || attempt >= MAX_ATTEMPTS)
             {
                 break;
             }
 
-            const int delay = response.statusCode == 429
-                ? std::clamp(response.retryAfterSeconds, 1, 5)
-                : attempt;
+            const int delay = attempt;
 
             std::this_thread::sleep_for(std::chrono::seconds(delay));
         }
@@ -882,12 +995,20 @@ namespace blitzdj
                 continue;
             }
 
+            const auto name = getString(artist, "name");
+
+            if (name.empty())
+            {
+                continue;
+            }
+
             if (!track.artist.empty())
             {
                 track.artist += ", ";
             }
 
-            track.artist += getString(artist, "name");
+            track.artist += name;
+            track.artists.push_back(name);
         }
 
         const auto& album = objectAt(data, "album");
@@ -973,7 +1094,7 @@ namespace blitzdj
         const auto response = request(
             "GET",
             "/search?q=" + urlEncode(query) +
-            "&type=track&limit=" + std::to_string(limit) +
+            "&type=track&market=from_token&limit=" + std::to_string(limit) +
             "&offset=" + std::to_string(offset)
         );
 
@@ -1002,7 +1123,7 @@ namespace blitzdj
             return std::nullopt;
         }
 
-        const auto response = request("GET", "/tracks/" + urlEncode(trackId));
+        const auto response = request("GET", "/tracks/" + urlEncode(trackId) + "?market=from_token");
 
         if (!response.success)
         {
@@ -1010,6 +1131,74 @@ namespace blitzdj
         }
 
         return parseTrack(response.data);
+    }
+
+    std::vector<std::string> BlitzSpotify::getTopArtistNames(int limit, const std::string& timeRange)
+    {
+        std::vector<std::string> names;
+
+        if (!hasScope("user-top-read"))
+        {
+            return names;
+        }
+
+        limit = std::clamp(limit, 1, 50);
+
+        const auto response = request(
+            "GET",
+            "/me/top/artists?limit=" + std::to_string(limit) + "&time_range=" + urlEncode(timeRange)
+        );
+
+        if (!response.success)
+        {
+            return names;
+        }
+
+        for (const auto& item : arrayAt(response.data, "items"))
+        {
+            const auto name = item.is_object() ? getString(item, "name") : std::string();
+
+            if (!name.empty())
+            {
+                names.push_back(name);
+            }
+        }
+
+        return names;
+    }
+
+    std::vector<SpotifyTrack> BlitzSpotify::getRecentlyPlayed(int limit)
+    {
+        std::vector<SpotifyTrack> tracks;
+
+        if (!hasScope("user-read-recently-played"))
+        {
+            return tracks;
+        }
+
+        limit = std::clamp(limit, 1, 50);
+
+        const auto response = request("GET", "/me/player/recently-played?limit=" + std::to_string(limit));
+
+        if (!response.success)
+        {
+            return tracks;
+        }
+
+        for (const auto& item : arrayAt(response.data, "items"))
+        {
+            if (item.is_object())
+            {
+                auto track = parseTrack(objectAt(item, "track"));
+
+                if (!track.id.empty())
+                {
+                    tracks.push_back(std::move(track));
+                }
+            }
+        }
+
+        return tracks;
     }
 
     std::string BlitzSpotify::playerEndpoint(const std::string& path) const
@@ -1023,10 +1212,52 @@ namespace blitzdj
         return "/me/player" + path + separator + "device_id=" + urlEncode(deviceId_);
     }
 
+    SpotifyResponse BlitzSpotify::playerRequest(const std::string& method, const std::string& path, const Json& body)
+    {
+        Lock lock(mutex_);
+
+        auto response = request(method, playerEndpoint(path), body);
+
+        if (response.success || response.statusCode == 429)
+        {
+            return response;
+        }
+
+        if (response.statusCode == 404 && !deviceId_.empty())
+        {
+            deviceId_.clear();
+            saveSession();
+
+            response = request(method, playerEndpoint(path), body);
+
+            if (response.success || response.statusCode == 429)
+            {
+                return response;
+            }
+        }
+
+        if (!isNoActiveDevice(response))
+        {
+            return response;
+        }
+
+        const auto error = lastError_;
+        const auto status = lastStatusCode_;
+
+        if (!activateDevice(false))
+        {
+            setError(error, status);
+            return response;
+        }
+
+        response = request(method, playerEndpoint(path), body);
+        return response;
+    }
+
     bool BlitzSpotify::play()
     {
         Lock lock(mutex_);
-        return request("PUT", playerEndpoint("/play")).success;
+        return playerRequest("PUT", "/play").success;
     }
 
     bool BlitzSpotify::resume()
@@ -1055,7 +1286,7 @@ namespace blitzdj
             return false;
         }
 
-        return request("PUT", playerEndpoint("/play"), Json{{"uris", trackUris}}).success;
+        return playerRequest("PUT", "/play", Json{{"uris", trackUris}}).success;
     }
 
     bool BlitzSpotify::playPlaylist(const std::string& playlistUri)
@@ -1068,25 +1299,25 @@ namespace blitzdj
             return false;
         }
 
-        return request("PUT", playerEndpoint("/play"), Json{{"context_uri", playlistUri}}).success;
+        return playerRequest("PUT", "/play", Json{{"context_uri", playlistUri}}).success;
     }
 
     bool BlitzSpotify::pause()
     {
         Lock lock(mutex_);
-        return request("PUT", playerEndpoint("/pause")).success;
+        return playerRequest("PUT", "/pause").success;
     }
 
     bool BlitzSpotify::nextTrack()
     {
         Lock lock(mutex_);
-        return request("POST", playerEndpoint("/next")).success;
+        return playerRequest("POST", "/next").success;
     }
 
     bool BlitzSpotify::previousTrack()
     {
         Lock lock(mutex_);
-        return request("POST", playerEndpoint("/previous")).success;
+        return playerRequest("POST", "/previous").success;
     }
 
     bool BlitzSpotify::seek(int positionMs)
@@ -1099,7 +1330,7 @@ namespace blitzdj
             return false;
         }
 
-        return request("PUT", playerEndpoint("/seek?position_ms=" + std::to_string(positionMs))).success;
+        return playerRequest("PUT", "/seek?position_ms=" + std::to_string(positionMs)).success;
     }
 
     bool BlitzSpotify::setVolume(int volume)
@@ -1112,13 +1343,13 @@ namespace blitzdj
             return false;
         }
 
-        return request("PUT", playerEndpoint("/volume?volume_percent=" + std::to_string(volume))).success;
+        return playerRequest("PUT", "/volume?volume_percent=" + std::to_string(volume)).success;
     }
 
     bool BlitzSpotify::setShuffle(bool enabled)
     {
         Lock lock(mutex_);
-        return request("PUT", playerEndpoint(std::string("/shuffle?state=") + (enabled ? "true" : "false"))).success;
+        return playerRequest("PUT", std::string("/shuffle?state=") + (enabled ? "true" : "false")).success;
     }
 
     bool BlitzSpotify::setRepeat(const std::string& mode)
@@ -1131,7 +1362,7 @@ namespace blitzdj
             return false;
         }
 
-        return request("PUT", playerEndpoint("/repeat?state=" + mode)).success;
+        return playerRequest("PUT", "/repeat?state=" + mode).success;
     }
 
     bool BlitzSpotify::addToQueue(const std::string& trackUri)
@@ -1144,7 +1375,7 @@ namespace blitzdj
             return false;
         }
 
-        return request("POST", playerEndpoint("/queue?uri=" + urlEncode(trackUri))).success;
+        return playerRequest("POST", "/queue?uri=" + urlEncode(trackUri)).success;
     }
 
     Json BlitzSpotify::getQueue()
@@ -1177,7 +1408,7 @@ namespace blitzdj
 
     std::optional<SpotifyPlayback> BlitzSpotify::getPlayback()
     {
-        const auto response = request("GET", "/me/player");
+        const auto response = request("GET", "/me/player?market=from_token");
 
         if (!response.success || response.statusCode == 204 || response.data.empty())
         {
@@ -1250,6 +1481,31 @@ namespace blitzdj
         }
 
         return response.success;
+    }
+
+    bool BlitzSpotify::activateDevice(bool startPlaying)
+    {
+        Lock lock(mutex_);
+
+        auto devices = getDevices();
+
+        devices.erase(std::remove_if(devices.begin(), devices.end(), [](const SpotifyDevice& device)
+        {
+            return device.id.empty() || device.restricted;
+        }), devices.end());
+
+        if (devices.empty())
+        {
+            setError("No active Spotify device. Open Spotify on a phone, computer or speaker and play something.", 404);
+            return false;
+        }
+
+        std::stable_sort(devices.begin(), devices.end(), [](const SpotifyDevice& a, const SpotifyDevice& b)
+        {
+            return deviceRank(a) < deviceRank(b);
+        });
+
+        return transferPlayback(devices.front().id, startPlaying);
     }
 
     void BlitzSpotify::setDevice(const std::string& deviceId)
@@ -1327,6 +1583,12 @@ namespace blitzdj
     {
         Lock lock(mutex_);
         return lastStatusCode_;
+    }
+
+    bool BlitzSpotify::isRateLimited() const
+    {
+        Lock lock(mutex_);
+        return std::chrono::steady_clock::now() < rateLimitedUntil_;
     }
 
     void BlitzSpotify::clearError()

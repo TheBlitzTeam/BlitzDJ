@@ -4,12 +4,14 @@
 #include "BlitzSpotify.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace blitzdj
@@ -28,12 +30,19 @@ namespace blitzdj
         int searchOffsetRange = 100;
         int updateIntervalMs = 5000;
         int queueThresholdMs = 30000;
+        int maxIdleIntervalMs = 15000;
+        int failureBackoffMs = 20000;
+        int candidateCacheMs = 600000;
+
+        double artistMix = 0.35;
 
         std::size_t initialQueueSize = 0;
 
         bool autoDJ = true;
         bool autoPlay = false;
         bool avoidExplicit = false;
+        bool followCurrentArtist = true;
+        bool useListeningHistory = true;
     };
 
     class BlitzDJ
@@ -127,7 +136,42 @@ namespace blitzdj
 
         std::mt19937 random_;
 
+        struct CandidatePool
+        {
+            std::vector<SpotifyTrack> tracks;
+            std::chrono::steady_clock::time_point expiresAt{};
+        };
+
+        std::unordered_map<std::string, CandidatePool> pools_;
+
+        std::string currentArtist_;
+
+        std::chrono::steady_clock::time_point nextAttemptAt_{};
+
+        std::atomic<int> nextDelayMs_{0};
+        std::atomic<bool> seeded_{false};
+
         void runLoop();
+
+        void seedFromAccount();
+
+        std::string pickQuery();
+
+        std::vector<SpotifyTrack> candidatesFor(
+            const std::string& query,
+            int limit,
+            bool fresh,
+            bool& fetched
+        );
+
+        std::vector<SpotifyTrack> selectFromQueries(
+            std::size_t count,
+            int limit
+        );
+
+        void syncSpotifyQueue();
+
+        static std::string artistQuery(const std::string& artist);
 
         bool updateAutoDJ();
 

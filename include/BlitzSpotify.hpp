@@ -26,6 +26,8 @@ namespace blitzdj
         std::string album;
         std::string imageUrl;
 
+        std::vector<std::string> artists;
+
         int durationMs = 0;
         bool explicitContent = false;
         bool playable = true;
@@ -61,6 +63,7 @@ namespace blitzdj
         std::string accessToken;
         std::string refreshToken;
         std::string tokenType = "Bearer";
+        std::string scope;
 
         std::chrono::system_clock::time_point expiresAt{};
 
@@ -128,6 +131,10 @@ namespace blitzdj
         void setTokens(const SpotifyTokens& tokens);
         SpotifyTokens getTokens() const;
 
+        bool hasScope(const std::string& scope) const;
+
+        static const char* requiredScopes();
+
         Json getCurrentUser();
 
         std::vector<SpotifyTrack> searchTracks(
@@ -138,6 +145,15 @@ namespace blitzdj
 
         std::optional<SpotifyTrack> getTrack(
             const std::string& trackId
+        );
+
+        std::vector<std::string> getTopArtistNames(
+            int limit = 20,
+            const std::string& timeRange = "medium_term"
+        );
+
+        std::vector<SpotifyTrack> getRecentlyPlayed(
+            int limit = 20
         );
 
         bool play();
@@ -179,6 +195,8 @@ namespace blitzdj
             bool startPlaying = false
         );
 
+        bool activateDevice(bool startPlaying = false);
+
         void setDevice(const std::string& deviceId);
         std::string getDevice() const;
 
@@ -195,6 +213,8 @@ namespace blitzdj
 
         std::string getLastError() const;
         long getLastStatusCode() const;
+
+        bool isRateLimited() const;
 
         void clearError();
 
@@ -222,6 +242,8 @@ namespace blitzdj
 
         ErrorLogger errorLogger_;
 
+        std::chrono::steady_clock::time_point rateLimitedUntil_{};
+
         mutable std::recursive_mutex mutex_;
 
         static constexpr const char* API_URL =
@@ -234,10 +256,17 @@ namespace blitzdj
             "https://accounts.spotify.com/api/token";
 
         static constexpr int MAX_ATTEMPTS = 3;
+        static constexpr int MAX_INLINE_RETRY_SECONDS = 5;
 
         SpotifyResponse request(
             const std::string& method,
             const std::string& endpoint,
+            const Json& body = nullptr
+        );
+
+        SpotifyResponse playerRequest(
+            const std::string& method,
+            const std::string& path,
             const Json& body = nullptr
         );
 

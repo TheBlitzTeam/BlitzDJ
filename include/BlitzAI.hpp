@@ -21,6 +21,7 @@ namespace blitzdj
 
         double favoriteArtistWeight = 3.0;
         double favoriteTrackWeight = 5.0;
+        double seedArtistWeight = 1.5;
         double diversityWeight = 2.0;
         double explorationWeight = 1.0;
 
@@ -46,6 +47,12 @@ namespace blitzdj
         void setFavoriteTracks(
             const std::vector<std::string>& trackIds
         );
+
+        void setSeedArtists(
+            const std::vector<std::string>& artists
+        );
+
+        std::vector<std::string> getSeedArtists() const;
 
         std::vector<std::string> getFavoriteArtists() const;
         std::vector<std::string> getFavoriteTracks() const;
@@ -86,17 +93,21 @@ namespace blitzdj
 
         void setRandomSeed(std::uint32_t seed);
 
+        static std::string songKey(const SpotifyTrack& track);
+
     private:
         BlitzAIConfig config_;
 
         std::unordered_set<std::string> favoriteArtists_;
         std::unordered_set<std::string> favoriteTracks_;
+        std::unordered_set<std::string> seedArtists_;
 
         std::deque<SpotifyTrack> history_;
         std::unordered_map<std::string, std::size_t> recentTrackCounts_;
 
         std::deque<std::string> queuedOrder_;
-        std::unordered_set<std::string> queuedTracks_;
+        std::unordered_map<std::string, std::string> queuedTracks_;
+        std::unordered_map<std::string, std::size_t> recentSongCounts_;
 
         std::mt19937 random_;
 
@@ -106,7 +117,12 @@ namespace blitzdj
 
         static std::vector<std::string> splitArtists(const std::string& artists);
 
-        bool isRecentUnlocked(const std::string& trackId) const;
+        static std::vector<std::string> trackArtists(const SpotifyTrack& track);
+
+        void addSongUnlocked(const std::string& key);
+        void removeSongUnlocked(const std::string& key);
+
+        bool isRecentUnlocked(const SpotifyTrack& track) const;
 
         bool isEligibleUnlocked(const SpotifyTrack& track) const;
 
@@ -119,7 +135,7 @@ namespace blitzdj
             const std::vector<SpotifyTrack>& candidates
         ) const;
 
-        void markQueuedUnlocked(const std::string& trackId);
+        void markQueuedUnlocked(const SpotifyTrack& track);
 
         void trimHistoryUnlocked();
     };

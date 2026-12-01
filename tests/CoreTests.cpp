@@ -1,9 +1,11 @@
 #include "BlitzAI.hpp"
+#include "BlitzDJ.hpp"
 #include "BlitzDJBridge.h"
 #include "BlitzSpotify.hpp"
 #include "Crypto.hpp"
 #include "OAuthCallbackServer.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <functional>
@@ -77,6 +79,151 @@ namespace
         const auto valueStart = start + key.size() + 1;
         const auto end = url.find('&', valueStart);
         return BlitzSpotify::urlDecode(url.substr(valueStart, end == std::string::npos ? std::string::npos : end - valueStart));
+    }
+
+    void connect(BlitzSpotify& spotify, std::vector<HttpRequest>& log, FakeHttpClient::Handler handler, const std::string& scope)
+    {
+        spotify.setHttpClient(std::make_unique<FakeHttpClient>(log, std::move(handler)));
+        spotify.initialize();
+
+        SpotifyTokens tokens;
+        tokens.accessToken = "access";
+        tokens.refreshToken = "refresh";
+        tokens.scope = scope;
+        tokens.expiresAt = std::chrono::system_clock::now() + std::chrono::hours(1);
+        spotify.setTokens(tokens);
+    }
+
+    void testPlayerRecovery()
+    {
+        std::vector<HttpRequest> log;
+        bool transferred = false;
+
+        auto handler = [&](const HttpRequest& request)
+        {
+            HttpResponse response;
+
+            if (request.url.find("device_id=old") != std::string::npos)
+            {
+                response.statusCode = 404;
+                response.body = R"({"error":{"status":404,"message":"Device not found"}})";
+            }
+            else if (request.url.find("/me/player/next") != std::string::npos)
+            {
+                response.statusCode = 204;
+            }
+            else if (request.url.find("/me/player/devices") != std::string::npos)
+            {
+                response.statusCode = 200;
+                response.body = R"({"devices":[
+                    {"id":"tv","name":"TV","type":"TV","is_active":false,"is_restricted":true},
+                    {"id":"speaker","name":"Speaker","type":"Speaker","is_active":false},
+                    {"id":"phone","name":"Phone","type":"Smartphone","is_active":false}
+                ]})";
+            }
+            else if (request.method == "PUT" && request.url.find("/me/player/play") != std::string::npos)
+            {
+                response.statusCode = transferred ? 204 : 404;
+
+                if (!transferred)
+                {
+                    response.body = R"({"error":{"status":404,"message":"Player command failed: No active device found","reason":"NO_ACTIVE_DEVICE"}})";
+                }
+            }
+            else if (request.method == "PUT" && request.url.size() >= 10 && request.url.compare(request.url.size() - 10, 10, "/me/player") == 0)
+            {
+                transferred = request.body.find("\"phone\"") != std::string::npos;
+                response.statusCode = 204;
+            }
+            else if (request.url.find("/search") != std::string::npos)
+            {
+                response.statusCode = 200;
+                response.body = R"({"tracks":{"items":[]}})";
+            }
+            else
+            {
+                response.statusCode = 500;
+            }
+
+            return response;
+        };
+
+        BlitzSpotify spotify("client", "blitzdj://callback");
+        connect(spotify, log, handler, "user-read-private user-top-read");
+
+        check(spotify.hasScope("user-top-read"), "scope granted");
+        check(!spotify.hasScope("user-read-recently-played"), "scope missing");
+        check(spotify.getRecentlyPlayed().empty() && log.empty(), "missing scope skips request");
+
+        spotify.setDevice("old");
+        check(spotify.nextTrack(), "stale device falls back");
+        check(spotify.getDevice().empty(), "stale device cleared");
+
+        check(spotify.play(), "inactive device activated");
+        check(transferred, "smartphone preferred over speaker and restricted tv");
+        check(spotify.getDevice() == "phone", "activated device stored");
+
+        spotify.searchTracks("abc");
+        check(log.back().url.find("market=from_token") != std::string::npos, "search uses user market");
+    }
+
+    void testRateLimit()
+    {
+        std::vector<HttpRequest> log;
+
+        auto handler = [](const HttpRequest&)
+        {
+            HttpResponse response;
+            response.statusCode = 429;
+            response.retryAfterSeconds = 120;
+            return response;
+        };
+
+        BlitzSpotify spotify("client", "blitzdj://callback");
+        connect(spotify, log, handler, "");
+
+        check(spotify.getDevices().empty(), "rate limited request fails");
+        check(log.size() == 1, "long retry-after is not retried inline");
+        check(spotify.isRateLimited(), "rate limit remembered");
+        check(spotify.getLastError().find("120 seconds") != std::string::npos, "rate limit message has wait");
+
+        spotify.getDevices();
+        check(log.size() == 1, "requests blocked while rate limited");
+        check(spotify.getLastStatusCode() == 429, "blocked request reports 429");
+    }
+
+    void testSongDedupe()
+    {
+        BlitzAI ai;
+        ai.setRandomSeed(7);
+
+        auto make = [](const std::string& id, const std::string& name, const std::string& artist)
+        {
+            SpotifyTrack track;
+            track.id = id;
+            track.uri = "spotify:track:" + id;
+            track.name = name;
+            track.artist = artist;
+            track.artists = {artist};
+            return track;
+        };
+
+        const std::vector<SpotifyTrack> candidates{
+            make("a", "Midnight City", "M83"),
+            make("b", "Midnight City - Remastered 2021", "M83"),
+            make("c", "Midnight City (Live)", "Other"),
+            make("d", "Wait", "M83")
+        };
+
+        check(BlitzAI::songKey(candidates[0]) == BlitzAI::songKey(candidates[1]), "versions share song key");
+        check(ai.rankTracks(candidates).size() == 3, "versions deduplicated");
+
+        ai.recordPlayed(candidates[1]);
+        const auto ranked = ai.rankTracks(candidates);
+        check(ranked.size() == 2, "played song excludes other versions");
+
+        ai.setSeedArtists({"other"});
+        check(ai.scoreTrack(candidates[2]) > ai.scoreTrack(candidates[3]), "seed artist boosted");
     }
 
     void testCrypto()
@@ -246,6 +393,79 @@ namespace
         check(!ai.isQueued("t0") && ai.hasPlayed("t0"), "played moves from queue to history");
     }
 
+    void testDJCandidates()
+    {
+        std::vector<HttpRequest> log;
+        int searches = 0;
+        std::vector<std::string> queued;
+
+        auto handler = [&](const HttpRequest& request)
+        {
+            HttpResponse response;
+            response.statusCode = 200;
+
+            if (request.url.find("/search") != std::string::npos)
+            {
+                ++searches;
+                Json items = Json::array();
+
+                for (int i = 0; i < 10; ++i)
+                {
+                    items.push_back({
+                        {"id", "t" + std::to_string(i)},
+                        {"uri", "spotify:track:t" + std::to_string(i)},
+                        {"name", "Song " + std::to_string(i)},
+                        {"artists", Json::array({Json{{"name", "Artist " + std::to_string(i)}}})}
+                    });
+                }
+
+                response.body = Json{{"tracks", {{"items", items}}}}.dump();
+            }
+            else if (request.method == "GET" && request.url.find("/me/player/queue") != std::string::npos)
+            {
+                response.body = R"({"queue":[{"type":"track","id":"t0","uri":"spotify:track:t0","name":"Song 0","artists":[{"name":"Artist 0"}]}]})";
+            }
+            else if (request.method == "POST" && request.url.find("/me/player/queue") != std::string::npos)
+            {
+                queued.push_back(request.url);
+                response.statusCode = 204;
+            }
+            else
+            {
+                response.statusCode = 404;
+            }
+
+            return response;
+        };
+
+        BlitzDJConfig config;
+        config.clientId = "client";
+        config.searchQuery = "lofi";
+        config.artistMix = 0.0;
+        config.useListeningHistory = false;
+
+        BlitzDJ dj(config);
+        connect(dj.spotify(), log, handler, "");
+
+        check(dj.queueRecommendedTracks(2), "dj queues tracks");
+        const int firstSearches = searches;
+        check(dj.queueRecommendedTracks(2), "dj queues again");
+        check(searches == firstSearches, "candidate pool reused");
+        check(queued.size() == 4, "four tracks queued");
+
+        bool queuedExisting = false;
+
+        for (const auto& url : queued)
+        {
+            if (url.find("t0") != std::string::npos && url.find("t0") + 2 == url.size())
+            {
+                queuedExisting = true;
+            }
+        }
+
+        check(!queuedExisting, "tracks already in spotify queue skipped");
+    }
+
     void testCallbackServer()
     {
         check(OAuthCallbackServer::supports("http://127.0.0.1:8888/callback"), "loopback supported");
@@ -319,6 +539,10 @@ int main()
     testCrypto();
     testAuthenticationFlow();
     testAI();
+    testPlayerRecovery();
+    testRateLimit();
+    testSongDedupe();
+    testDJCandidates();
     testCallbackServer();
     testBridge();
 
