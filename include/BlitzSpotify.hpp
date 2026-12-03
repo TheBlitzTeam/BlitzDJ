@@ -3,12 +3,14 @@
 #include "HttpClient.hpp"
 
 #include <chrono>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -230,6 +232,11 @@ namespace blitzdj
         SpotifyTokens tokens_;
 
         std::unique_ptr<HttpClient> http_;
+        std::mutex httpMutex_;
+
+        std::atomic<bool> pooled_{false};
+        std::vector<std::unique_ptr<HttpClient>> pool_;
+        std::mutex poolMutex_;
 
         bool initialized_ = false;
         bool autoDJEnabled_ = false;
@@ -239,6 +246,7 @@ namespace blitzdj
 
         std::string lastError_;
         long lastStatusCode_ = 0;
+        std::thread::id lastErrorThread_;
 
         ErrorLogger errorLogger_;
 
@@ -257,6 +265,11 @@ namespace blitzdj
 
         static constexpr int MAX_ATTEMPTS = 3;
         static constexpr int MAX_INLINE_RETRY_SECONDS = 5;
+        static constexpr std::size_t MAX_POOLED_CLIENTS = 6;
+
+        HttpResponse send(const HttpRequest& request);
+
+        void clearOwnError();
 
         SpotifyResponse request(
             const std::string& method,

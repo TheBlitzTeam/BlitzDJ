@@ -5,6 +5,7 @@
 #include "Crypto.hpp"
 #include "OAuthCallbackServer.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -466,6 +467,184 @@ namespace
         check(!queuedExisting, "tracks already in spotify queue skipped");
     }
 
+    void testLearning()
+    {
+        BlitzAI ai;
+
+        SpotifyTrack loved;
+        loved.id = "l";
+        loved.uri = "spotify:track:l";
+        loved.name = "Loved";
+        loved.artists = {"Loved Artist"};
+        loved.artist = "Loved Artist";
+
+        SpotifyTrack skipped = loved;
+        skipped.id = "s";
+        skipped.uri = "spotify:track:s";
+        skipped.name = "Skipped";
+        skipped.artists = {"Skipped Artist"};
+        skipped.artist = "Skipped Artist";
+
+        const double before = ai.scoreTrack(skipped);
+
+        ai.recordSkip(skipped);
+        ai.recordSkip(skipped);
+        ai.recordCompleted(loved);
+
+        check(ai.scoreTrack(skipped) < before, "skips lower artist score");
+        check(ai.scoreTrack(loved) > ai.scoreTrack(skipped), "completed artist beats skipped artist");
+        check(ai.getArtistAffinity("SKIPPED ARTIST") < 0.0, "affinity lookup normalized");
+
+        BlitzAI restored;
+        restored.importProfile(ai.exportProfile());
+        check(restored.getArtistAffinity("loved artist") > 0.0, "profile round trip");
+
+        restored.importProfile(Json::array());
+        check(restored.getArtistAffinity("loved artist") == 0.0, "invalid profile clears affinity");
+    }
+
+    void testDJPrefetchAndLearning()
+    {
+        const auto directory = std::filesystem::temp_directory_path() / "blitzdj-dj-test";
+        std::filesystem::remove_all(directory);
+        std::filesystem::create_directories(directory);
+
+        std::vector<HttpRequest> log;
+        int searches = 0;
+        int queued = 0;
+        std::string trackId = "now";
+        int progress = 0;
+
+        auto handler = [&](const HttpRequest& request)
+        {
+            HttpResponse response;
+            response.statusCode = 200;
+
+            if (request.url.find("/search") != std::string::npos)
+            {
+                ++searches;
+                Json items = Json::array();
+
+                for (int i = 0; i < 10; ++i)
+                {
+                    items.push_back({
+                        {"id", "c" + std::to_string(i)},
+                        {"uri", "spotify:track:c" + std::to_string(i)},
+                        {"name", "Candidate " + std::to_string(i)},
+                        {"artists", Json::array({Json{{"name", "Band " + std::to_string(i)}}})}
+                    });
+                }
+
+                response.body = Json{{"tracks", {{"items", items}}}}.dump();
+            }
+            else if (request.method == "GET" && request.url.find("/me/player/queue") != std::string::npos)
+            {
+                response.body = R"({"queue":[]})";
+            }
+            else if (request.method == "POST" && request.url.find("/me/player/queue") != std::string::npos)
+            {
+                ++queued;
+                response.statusCode = 204;
+            }
+            else if (request.method == "GET" && request.url.find("/me/player?") != std::string::npos)
+            {
+                response.body = Json{
+                    {"is_playing", true},
+                    {"progress_ms", progress},
+                    {"item", {
+                        {"type", "track"},
+                        {"id", trackId},
+                        {"uri", "spotify:track:" + trackId},
+                        {"name", "Now " + trackId},
+                        {"duration_ms", 200000},
+                        {"artists", Json::array({Json{{"name", "Current Artist"}}})}
+                    }}
+                }.dump();
+            }
+            else
+            {
+                response.statusCode = 404;
+            }
+
+            return response;
+        };
+
+        BlitzDJConfig config;
+        config.clientId = "client";
+        config.sessionPath = (directory / "session.json").string();
+        config.artistMix = 0.0;
+        config.useListeningHistory = false;
+
+        BlitzDJ dj(config);
+        connect(dj.spotify(), log, handler, "");
+
+        dj.update();
+        check(dj.getUpNext().has_value(), "next track prepared early");
+        const int searchesAfterPrepare = searches;
+        check(searchesAfterPrepare > 0 && queued == 0, "prepare searches without queueing");
+
+        progress = 180000;
+        dj.update();
+        check(queued == 1, "prepared track queued at threshold");
+        check(searches == searchesAfterPrepare, "queueing reuses prepared pick");
+
+        trackId = "next";
+        progress = 1000;
+        dj.update();
+        check(dj.ai().getArtistAffinity("Current Artist") > 0.0, "completed track rewards artist");
+        check(std::filesystem::exists(directory / "session.profile.json"), "profile saved");
+
+        trackId = "after";
+        progress = 0;
+        dj.update();
+        check(dj.ai().getArtistAffinity("Current Artist") < 0.0, "early track change counts as skip");
+
+        BlitzDJ reloaded(config);
+        reloaded.spotify().setHttpClient(std::make_unique<FakeHttpClient>(log, handler));
+        reloaded.initialize();
+        check(reloaded.ai().getArtistAffinity("Current Artist") != 0.0, "profile loaded on start");
+
+        std::filesystem::remove_all(directory);
+    }
+
+    void testConcurrentRequests()
+    {
+        std::vector<HttpRequest> log;
+
+        auto handler = [](const HttpRequest& request)
+        {
+            HttpResponse response;
+            response.statusCode = request.url.find("/me/player/next") != std::string::npos ? 204 : 200;
+            response.body = request.url.find("/search") != std::string::npos ? R"({"tracks":{"items":[]}})" : "";
+            return response;
+        };
+
+        BlitzSpotify spotify("client", "blitzdj://callback");
+        connect(spotify, log, handler, "");
+
+        std::vector<std::thread> threads;
+        std::atomic<int> successes{0};
+
+        for (int i = 0; i < 8; ++i)
+        {
+            threads.emplace_back([&spotify, &successes, i]
+            {
+                if (i % 2 == 0 ? spotify.nextTrack() : (spotify.searchTracks("x"), true))
+                {
+                    ++successes;
+                }
+            });
+        }
+
+        for (auto& thread : threads)
+        {
+            thread.join();
+        }
+
+        check(successes.load() == 8, "concurrent requests complete");
+        check(log.size() == 8, "each concurrent request sent once");
+    }
+
     void testCallbackServer()
     {
         check(OAuthCallbackServer::supports("http://127.0.0.1:8888/callback"), "loopback supported");
@@ -543,6 +722,9 @@ int main()
     testRateLimit();
     testSongDedupe();
     testDJCandidates();
+    testLearning();
+    testDJPrefetchAndLearning();
+    testConcurrentRequests();
     testCallbackServer();
     testBridge();
 

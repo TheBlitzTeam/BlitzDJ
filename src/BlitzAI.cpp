@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <iterator>
 #include <limits>
 #include <utility>
 
@@ -332,6 +334,87 @@ namespace blitzdj
         trimHistoryUnlocked();
     }
 
+    void BlitzAI::adjustAffinityUnlocked(const SpotifyTrack& track, double delta)
+    {
+        const double decay = std::clamp(config_.affinityDecay, 0.0, 1.0);
+
+        for (auto it = affinity_.begin(); it != affinity_.end();)
+        {
+            it->second *= decay;
+            it = std::abs(it->second) < 0.05 ? affinity_.erase(it) : std::next(it);
+        }
+
+        for (const auto& artist : trackArtists(track))
+        {
+            auto& value = affinity_[artist];
+            value = std::clamp(value + delta, -4.0, 3.0);
+        }
+    }
+
+    void BlitzAI::recordSkip(const SpotifyTrack& track)
+    {
+        Lock lock(mutex_);
+        adjustAffinityUnlocked(track, -std::abs(config_.skipPenalty));
+    }
+
+    void BlitzAI::recordCompleted(const SpotifyTrack& track)
+    {
+        Lock lock(mutex_);
+        adjustAffinityUnlocked(track, std::abs(config_.completionReward));
+    }
+
+    double BlitzAI::getArtistAffinity(const std::string& artist) const
+    {
+        Lock lock(mutex_);
+        const auto found = affinity_.find(normalize(artist));
+        return found == affinity_.end() ? 0.0 : found->second;
+    }
+
+    Json BlitzAI::exportProfile() const
+    {
+        Lock lock(mutex_);
+
+        Json affinity = Json::object();
+
+        for (const auto& [artist, value] : affinity_)
+        {
+            affinity[artist] = value;
+        }
+
+        return Json{{"version", 1}, {"affinity", affinity}};
+    }
+
+    void BlitzAI::importProfile(const Json& profile)
+    {
+        Lock lock(mutex_);
+        affinity_.clear();
+
+        if (!profile.is_object())
+        {
+            return;
+        }
+
+        const auto found = profile.find("affinity");
+
+        if (found == profile.end() || !found->is_object())
+        {
+            return;
+        }
+
+        for (const auto& [artist, value] : found->items())
+        {
+            if (value.is_number())
+            {
+                const auto name = normalize(artist);
+
+                if (!name.empty())
+                {
+                    affinity_[name] = std::clamp(value.get<double>(), -4.0, 3.0);
+                }
+            }
+        }
+    }
+
     void BlitzAI::markQueuedUnlocked(const SpotifyTrack& track)
     {
         if (track.id.empty() || queuedTracks_.count(track.id) != 0)
@@ -460,6 +543,20 @@ namespace blitzdj
             const double minutes = static_cast<double>(track.durationMs) / 60000.0;
             score += 1.0 / (1.0 + minutes);
         }
+
+        double affinity = 0.0;
+
+        for (const auto& artist : artists)
+        {
+            const auto found = affinity_.find(artist);
+
+            if (found != affinity_.end())
+            {
+                affinity += found->second;
+            }
+        }
+
+        score += config_.affinityWeight * std::clamp(affinity, -4.0, 3.0);
 
         if (isRecentUnlocked(track))
         {

@@ -237,26 +237,87 @@ namespace blitzdj
             return false;
         }
 
-        if (!http_)
+        if (!http_ && !pooled_.load())
         {
-            http_ = createDefaultHttpClient();
-        }
+            auto client = createDefaultHttpClient();
 
-        if (!http_)
-        {
-            setError("Could not create HTTP client.");
-            return false;
+            if (!client)
+            {
+                setError("Could not create HTTP client.");
+                return false;
+            }
+
+            std::lock_guard<std::mutex> poolLock(poolMutex_);
+            pool_.push_back(std::move(client));
+            pooled_.store(true);
         }
 
         initialized_ = true;
-        clearError();
+        clearOwnError();
         return true;
     }
 
     void BlitzSpotify::setHttpClient(std::unique_ptr<HttpClient> client)
     {
         Lock lock(mutex_);
+        std::lock_guard<std::mutex> httpLock(httpMutex_);
+        std::lock_guard<std::mutex> poolLock(poolMutex_);
+
         http_ = std::move(client);
+        pool_.clear();
+        pooled_.store(false);
+    }
+
+    HttpResponse BlitzSpotify::send(const HttpRequest& request)
+    {
+        if (!pooled_.load())
+        {
+            std::lock_guard<std::mutex> httpLock(httpMutex_);
+
+            if (http_)
+            {
+                return http_->send(request);
+            }
+
+            HttpResponse response;
+            response.error = "Could not create HTTP client.";
+            return response;
+        }
+
+        std::unique_ptr<HttpClient> client;
+
+        {
+            std::lock_guard<std::mutex> poolLock(poolMutex_);
+
+            if (!pool_.empty())
+            {
+                client = std::move(pool_.back());
+                pool_.pop_back();
+            }
+        }
+
+        if (!client)
+        {
+            client = createDefaultHttpClient();
+        }
+
+        if (!client)
+        {
+            HttpResponse response;
+            response.error = "Could not create HTTP client.";
+            return response;
+        }
+
+        auto response = client->send(request);
+
+        std::lock_guard<std::mutex> poolLock(poolMutex_);
+
+        if (pool_.size() < MAX_POOLED_CLIENTS)
+        {
+            pool_.push_back(std::move(client));
+        }
+
+        return response;
     }
 
     void BlitzSpotify::setErrorLogger(ErrorLogger logger)
@@ -520,7 +581,7 @@ namespace blitzdj
 
         if (result.success)
         {
-            clearError();
+            clearOwnError();
             return result;
         }
 
@@ -627,7 +688,7 @@ namespace blitzdj
 
         for (int attempt = 1; attempt <= MAX_ATTEMPTS; ++attempt)
         {
-            response = http_->send(http);
+            response = send(http);
 
             if (response.statusCode != 429 || attempt == MAX_ATTEMPTS)
             {
@@ -681,7 +742,7 @@ namespace blitzdj
             std::chrono::seconds(seconds - 60);
 
         saveSession();
-        clearError();
+        clearOwnError();
         return true;
     }
 
@@ -874,29 +935,6 @@ namespace blitzdj
 
     SpotifyResponse BlitzSpotify::request(const std::string& method, const std::string& endpoint, const Json& body)
     {
-        Lock lock(mutex_);
-
-        const auto now = std::chrono::steady_clock::now();
-
-        if (now < rateLimitedUntil_)
-        {
-            const auto wait = std::chrono::duration_cast<std::chrono::seconds>(rateLimitedUntil_ - now).count() + 1;
-
-            SpotifyResponse result;
-            result.statusCode = 429;
-            result.error = "Too many requests to Spotify. Wait " + std::to_string(wait) + " seconds and try again.";
-            setError(result.error, 429);
-            return result;
-        }
-
-        if (!initialize() || !ensureValidToken())
-        {
-            SpotifyResponse result;
-            result.error = lastError_;
-            result.statusCode = lastStatusCode_;
-            return result;
-        }
-
         const bool idempotent = method == "GET" || method == "PUT";
         bool refreshed = false;
 
@@ -913,38 +951,82 @@ namespace blitzdj
 
         for (int attempt = 1; ; ++attempt)
         {
-            http.headers = {
-                {"Authorization", tokens_.tokenType + " " + tokens_.accessToken},
-                {"Accept", "application/json"}
-            };
+            std::string usedToken;
 
-            if (!body.is_null())
             {
-                http.headers.emplace_back("Content-Type", "application/json");
-            }
+                Lock lock(mutex_);
 
-            response = http_->send(http);
+                const auto now = std::chrono::steady_clock::now();
 
-            if (response.statusCode == 401 && !refreshed && !tokens_.refreshToken.empty())
-            {
-                refreshed = true;
-
-                if (!refreshAccessToken())
+                if (now < rateLimitedUntil_)
                 {
+                    const auto wait = std::chrono::duration_cast<std::chrono::seconds>(rateLimitedUntil_ - now).count() + 1;
+
                     SpotifyResponse result;
-                    result.error = lastError_;
-                    result.statusCode = 401;
+                    result.statusCode = 429;
+                    result.error = "Too many requests to Spotify. Wait " + std::to_string(wait) + " seconds and try again.";
+                    setError(result.error, 429);
                     return result;
                 }
 
-                continue;
+                if (!initialize() || !ensureValidToken())
+                {
+                    SpotifyResponse result;
+                    result.error = lastError_;
+                    result.statusCode = lastStatusCode_;
+                    return result;
+                }
+
+                usedToken = tokens_.accessToken;
+
+                http.headers = {
+                    {"Authorization", tokens_.tokenType + " " + usedToken},
+                    {"Accept", "application/json"}
+                };
+
+                if (!body.is_null())
+                {
+                    http.headers.emplace_back("Content-Type", "application/json");
+                }
+            }
+
+            response = send(http);
+
+            if (response.statusCode == 401 && !refreshed)
+            {
+                Lock lock(mutex_);
+                refreshed = true;
+
+                if (!tokens_.accessToken.empty() && tokens_.accessToken != usedToken)
+                {
+                    continue;
+                }
+
+                if (!tokens_.refreshToken.empty())
+                {
+                    if (!refreshAccessToken())
+                    {
+                        SpotifyResponse result;
+                        result.error = lastError_;
+                        result.statusCode = 401;
+                        return result;
+                    }
+
+                    continue;
+                }
             }
 
             if (response.statusCode == 429)
             {
                 const int wait = std::max(1, response.retryAfterSeconds);
 
-                rateLimitedUntil_ = std::chrono::steady_clock::now() + std::chrono::seconds(wait);
+                {
+                    Lock lock(mutex_);
+                    rateLimitedUntil_ = std::max(
+                        rateLimitedUntil_,
+                        std::chrono::steady_clock::now() + std::chrono::seconds(wait)
+                    );
+                }
 
                 if (wait > MAX_INLINE_RETRY_SECONDS || attempt >= MAX_ATTEMPTS)
                 {
@@ -952,7 +1034,6 @@ namespace blitzdj
                 }
 
                 std::this_thread::sleep_for(std::chrono::seconds(wait));
-                rateLimitedUntil_ = {};
                 continue;
             }
 
@@ -964,11 +1045,10 @@ namespace blitzdj
                 break;
             }
 
-            const int delay = attempt;
-
-            std::this_thread::sleep_for(std::chrono::seconds(delay));
+            std::this_thread::sleep_for(std::chrono::milliseconds(400 * attempt));
         }
 
+        Lock lock(mutex_);
         return finishResponse(response, method + " " + endpoint.substr(0, endpoint.find('?')));
     }
 
@@ -1203,6 +1283,8 @@ namespace blitzdj
 
     std::string BlitzSpotify::playerEndpoint(const std::string& path) const
     {
+        Lock lock(mutex_);
+
         if (deviceId_.empty())
         {
             return "/me/player" + path;
@@ -1214,8 +1296,7 @@ namespace blitzdj
 
     SpotifyResponse BlitzSpotify::playerRequest(const std::string& method, const std::string& path, const Json& body)
     {
-        Lock lock(mutex_);
-
+        const auto usedDevice = getDevice();
         auto response = request(method, playerEndpoint(path), body);
 
         if (response.success || response.statusCode == 429)
@@ -1223,10 +1304,17 @@ namespace blitzdj
             return response;
         }
 
-        if (response.statusCode == 404 && !deviceId_.empty())
+        if (response.statusCode == 404 && !usedDevice.empty())
         {
-            deviceId_.clear();
-            saveSession();
+            {
+                Lock lock(mutex_);
+
+                if (deviceId_ == usedDevice)
+                {
+                    deviceId_.clear();
+                    saveSession();
+                }
+            }
 
             response = request(method, playerEndpoint(path), body);
 
@@ -1241,8 +1329,14 @@ namespace blitzdj
             return response;
         }
 
-        const auto error = lastError_;
-        const auto status = lastStatusCode_;
+        std::string error;
+        long status = 0;
+
+        {
+            Lock lock(mutex_);
+            error = lastError_;
+            status = lastStatusCode_;
+        }
 
         if (!activateDevice(false))
         {
@@ -1250,13 +1344,11 @@ namespace blitzdj
             return response;
         }
 
-        response = request(method, playerEndpoint(path), body);
-        return response;
+        return request(method, playerEndpoint(path), body);
     }
 
     bool BlitzSpotify::play()
     {
-        Lock lock(mutex_);
         return playerRequest("PUT", "/play").success;
     }
 
@@ -1272,8 +1364,6 @@ namespace blitzdj
 
     bool BlitzSpotify::playTracks(const std::vector<std::string>& trackUris)
     {
-        Lock lock(mutex_);
-
         if (trackUris.empty())
         {
             setError("At least one track URI is required.");
@@ -1291,8 +1381,6 @@ namespace blitzdj
 
     bool BlitzSpotify::playPlaylist(const std::string& playlistUri)
     {
-        Lock lock(mutex_);
-
         if (playlistUri.rfind("spotify:playlist:", 0) != 0)
         {
             setError("Invalid Spotify playlist URI.");
@@ -1304,26 +1392,21 @@ namespace blitzdj
 
     bool BlitzSpotify::pause()
     {
-        Lock lock(mutex_);
         return playerRequest("PUT", "/pause").success;
     }
 
     bool BlitzSpotify::nextTrack()
     {
-        Lock lock(mutex_);
         return playerRequest("POST", "/next").success;
     }
 
     bool BlitzSpotify::previousTrack()
     {
-        Lock lock(mutex_);
         return playerRequest("POST", "/previous").success;
     }
 
     bool BlitzSpotify::seek(int positionMs)
     {
-        Lock lock(mutex_);
-
         if (positionMs < 0)
         {
             setError("Position must be nonnegative.");
@@ -1335,8 +1418,6 @@ namespace blitzdj
 
     bool BlitzSpotify::setVolume(int volume)
     {
-        Lock lock(mutex_);
-
         if (volume < 0 || volume > 100)
         {
             setError("Volume must be between 0 and 100.");
@@ -1348,14 +1429,11 @@ namespace blitzdj
 
     bool BlitzSpotify::setShuffle(bool enabled)
     {
-        Lock lock(mutex_);
         return playerRequest("PUT", std::string("/shuffle?state=") + (enabled ? "true" : "false")).success;
     }
 
     bool BlitzSpotify::setRepeat(const std::string& mode)
     {
-        Lock lock(mutex_);
-
         if (mode != "off" && mode != "track" && mode != "context")
         {
             setError("Repeat mode must be off, track, or context.");
@@ -1367,8 +1445,6 @@ namespace blitzdj
 
     bool BlitzSpotify::addToQueue(const std::string& trackUri)
     {
-        Lock lock(mutex_);
-
         if (!isTrackUri(trackUri))
         {
             setError("Invalid Spotify track URI.");
@@ -1460,8 +1536,6 @@ namespace blitzdj
 
     bool BlitzSpotify::transferPlayback(const std::string& deviceId, bool startPlaying)
     {
-        Lock lock(mutex_);
-
         if (deviceId.empty())
         {
             setError("Device ID cannot be empty.");
@@ -1476,6 +1550,7 @@ namespace blitzdj
 
         if (response.success)
         {
+            Lock lock(mutex_);
             deviceId_ = deviceId;
             saveSession();
         }
@@ -1485,8 +1560,6 @@ namespace blitzdj
 
     bool BlitzSpotify::activateDevice(bool startPlaying)
     {
-        Lock lock(mutex_);
-
         auto devices = getDevices();
 
         devices.erase(std::remove_if(devices.begin(), devices.end(), [](const SpotifyDevice& device)
@@ -1535,9 +1608,7 @@ namespace blitzdj
 
     bool BlitzSpotify::queueAutomaticTrack(const SpotifyTrack& track)
     {
-        Lock lock(mutex_);
-
-        if (!autoDJEnabled_)
+        if (!isAutoDJEnabled())
         {
             setError("AutoDJ is disabled.");
             return false;
@@ -1548,9 +1619,7 @@ namespace blitzdj
 
     bool BlitzSpotify::queueAutomaticTracks(const std::vector<SpotifyTrack>& tracks)
     {
-        Lock lock(mutex_);
-
-        if (!autoDJEnabled_)
+        if (!isAutoDJEnabled())
         {
             setError("AutoDJ is disabled.");
             return false;
@@ -1598,10 +1667,22 @@ namespace blitzdj
         lastStatusCode_ = 0;
     }
 
+    void BlitzSpotify::clearOwnError()
+    {
+        Lock lock(mutex_);
+
+        if (lastErrorThread_ == std::this_thread::get_id())
+        {
+            lastError_.clear();
+            lastStatusCode_ = 0;
+        }
+    }
+
     void BlitzSpotify::setError(const std::string& message, long statusCode)
     {
         Lock lock(mutex_);
         lastError_ = message;
         lastStatusCode_ = statusCode;
+        lastErrorThread_ = std::this_thread::get_id();
     }
 }

@@ -22,6 +22,10 @@ namespace blitzdj
         double favoriteArtistWeight = 3.0;
         double favoriteTrackWeight = 5.0;
         double seedArtistWeight = 1.5;
+        double affinityWeight = 1.0;
+        double skipPenalty = 1.0;
+        double completionReward = 0.5;
+        double affinityDecay = 0.995;
         double diversityWeight = 2.0;
         double explorationWeight = 1.0;
 
@@ -64,6 +68,13 @@ namespace blitzdj
         void removeFavoriteTrack(const std::string& trackId);
 
         void recordPlayed(const SpotifyTrack& track);
+        void recordSkip(const SpotifyTrack& track);
+        void recordCompleted(const SpotifyTrack& track);
+
+        double getArtistAffinity(const std::string& artist) const;
+
+        Json exportProfile() const;
+        void importProfile(const Json& profile);
         void markQueued(const SpotifyTrack& track);
         void clearHistory();
 
@@ -101,6 +112,7 @@ namespace blitzdj
         std::unordered_set<std::string> favoriteArtists_;
         std::unordered_set<std::string> favoriteTracks_;
         std::unordered_set<std::string> seedArtists_;
+        std::unordered_map<std::string, double> affinity_;
 
         std::deque<SpotifyTrack> history_;
         std::unordered_map<std::string, std::size_t> recentTrackCounts_;
@@ -138,5 +150,7 @@ namespace blitzdj
         void markQueuedUnlocked(const SpotifyTrack& track);
 
         void trimHistoryUnlocked();
+
+        void adjustAffinityUnlocked(const SpotifyTrack& track, double delta);
     };
 }

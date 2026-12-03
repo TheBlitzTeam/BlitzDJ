@@ -11,6 +11,9 @@ BlitzDJ is a C++17 core with a desktop app (and a terminal app), a native Androi
 - AutoDJ mixes the search query with the current artist, favorite artists and your top Spotify artists
 - Ranking based on favorite artists, top artists, artist diversity and recent history
 - Skips other versions of songs already played (remasters, live, feat.) and tracks already in the Spotify queue
+- Learns from your listening: skipped artists drop, artists you listen to until the end rise, saved in `session.profile.json`
+- Picks the next track as soon as a song starts, so queueing at the end is a single request
+- Parallel search pages and requests that never block playback controls
 - Candidate cache, adaptive polling and Retry-After handling to stay under Spotify rate limits
 - Recovers from stale or inactive Spotify Connect devices automatically
 - Playback controls, search, devices and volume

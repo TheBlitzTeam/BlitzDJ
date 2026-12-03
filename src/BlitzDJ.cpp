@@ -2,7 +2,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <future>
 #include <iterator>
+#include <limits>
 #include <random>
 
 namespace blitzdj
@@ -26,6 +30,11 @@ namespace blitzdj
         autoDJEnabled_.store(config.autoDJ);
         spotify_.enableAutoDJ(config.autoDJ);
         spotify_.setSessionPath(config.sessionPath);
+
+        if (!config.sessionPath.empty())
+        {
+            profilePath_ = std::filesystem::path(config.sessionPath).replace_extension(".profile.json").string();
+        }
     }
 
     BlitzDJ::~BlitzDJ()
@@ -41,7 +50,72 @@ namespace blitzdj
         }
 
         spotify_.loadSession();
+        loadProfile();
         return true;
+    }
+
+    bool BlitzDJ::loadProfile()
+    {
+        if (profilePath_.empty())
+        {
+            return false;
+        }
+
+        std::ifstream file(profilePath_, std::ios::binary);
+
+        if (!file)
+        {
+            return false;
+        }
+
+        const Json profile = Json::parse(file, nullptr, false);
+
+        if (!profile.is_object())
+        {
+            return false;
+        }
+
+        ai_.importProfile(profile);
+        return true;
+    }
+
+    bool BlitzDJ::saveProfile()
+    {
+        if (profilePath_.empty())
+        {
+            return false;
+        }
+
+        std::error_code error;
+        const std::filesystem::path path(profilePath_);
+
+        if (path.has_parent_path())
+        {
+            std::filesystem::create_directories(path.parent_path(), error);
+        }
+
+        const auto temporary = profilePath_ + ".tmp";
+
+        {
+            std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+
+            if (!file)
+            {
+                return false;
+            }
+
+            file << ai_.exportProfile().dump();
+        }
+
+        std::filesystem::rename(temporary, path, error);
+
+        if (error)
+        {
+            std::filesystem::remove(path, error);
+            std::filesystem::rename(temporary, path, error);
+        }
+
+        return !error;
     }
 
     std::string BlitzDJ::getAuthorizationUrl()
@@ -78,6 +152,9 @@ namespace blitzdj
         currentArtist_.clear();
         pools_.clear();
         nextAttemptAt_ = {};
+        nextPick_.reset();
+        nextPickFor_.clear();
+        lastPlayback_.reset();
     }
 
     bool BlitzDJ::start()
@@ -188,14 +265,18 @@ namespace blitzdj
             return;
         }
 
-        const auto artists = spotify_.getTopArtistNames(20);
+        auto topArtists = std::async(std::launch::async, [this]
+        {
+            return spotify_.getTopArtistNames(20);
+        });
+
+        const auto recent = spotify_.getRecentlyPlayed(30);
+        const auto artists = topArtists.get();
 
         if (!artists.empty())
         {
             ai_.setSeedArtists(artists);
         }
-
-        const auto recent = spotify_.getRecentlyPlayed(30);
 
         for (auto it = recent.rbegin(); it != recent.rend(); ++it)
         {
@@ -226,6 +307,8 @@ namespace blitzdj
 
         if (remainingMs > config_.queueThresholdMs)
         {
+            prepareNextPick(playback->track.id);
+
             const int untilThreshold = remainingMs - config_.queueThresholdMs;
             const int maxInterval = std::max(baseInterval, config_.maxIdleIntervalMs);
             nextDelayMs_.store(std::clamp(untilThreshold, baseInterval, maxInterval));
@@ -260,6 +343,67 @@ namespace blitzdj
         return true;
     }
 
+    void BlitzDJ::prepareNextPick(const std::string& trackId)
+    {
+        {
+            Lock lock(stateMutex_);
+
+            if (nextPickFor_ == trackId || std::chrono::steady_clock::now() < nextAttemptAt_)
+            {
+                return;
+            }
+
+            nextPickFor_ = trackId;
+            nextPick_.reset();
+        }
+
+        auto selected = selectFromQueries(1, config_.searchLimit);
+
+        Lock lock(stateMutex_);
+
+        if (nextPickFor_ == trackId && !selected.empty())
+        {
+            nextPick_ = std::move(selected.front());
+        }
+    }
+
+    std::optional<SpotifyTrack> BlitzDJ::getUpNext() const
+    {
+        Lock lock(stateMutex_);
+        return nextPick_;
+    }
+
+    void BlitzDJ::learnFromTransition(const SpotifyPlayback& previous, std::chrono::milliseconds elapsed)
+    {
+        const int duration = previous.durationMs;
+
+        if (previous.track.id.empty() || duration <= 0)
+        {
+            return;
+        }
+
+        const long long played = previous.progressMs +
+            (previous.playing ? static_cast<long long>(elapsed.count()) : 0LL);
+
+        const bool completed = played >= duration - 45000 ||
+            static_cast<double>(played) >= duration * 0.85;
+
+        if (completed)
+        {
+            ai_.recordCompleted(previous.track);
+        }
+        else if (static_cast<double>(played) < duration * 0.5)
+        {
+            ai_.recordSkip(previous.track);
+        }
+        else
+        {
+            return;
+        }
+
+        saveProfile();
+    }
+
     void BlitzDJ::observePlayback(const SpotifyPlayback& playback)
     {
         if (playback.track.id.empty())
@@ -267,10 +411,25 @@ namespace blitzdj
             return;
         }
 
+        const auto now = std::chrono::steady_clock::now();
+        std::optional<SpotifyPlayback> previous;
+        std::chrono::milliseconds elapsed{0};
+
         {
             Lock lock(stateMutex_);
 
-            if (lastObservedTrackId_ == playback.track.id)
+            const bool changed = lastObservedTrackId_ != playback.track.id;
+
+            if (changed && lastPlayback_)
+            {
+                previous = lastPlayback_;
+                elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastPlaybackAt_);
+            }
+
+            lastPlayback_ = playback;
+            lastPlaybackAt_ = now;
+
+            if (!changed)
             {
                 return;
             }
@@ -287,6 +446,11 @@ namespace blitzdj
             {
                 currentArtist_ = playback.track.artist.substr(0, playback.track.artist.find(", "));
             }
+        }
+
+        if (previous)
+        {
+            learnFromTransition(*previous, elapsed);
         }
 
         ai_.recordPlayed(playback.track);
@@ -314,36 +478,37 @@ namespace blitzdj
             offset = distribution(random_) * pageSize;
         }
 
-        for (int page = 0; page < pages; ++page)
+        auto fetchPages = [&](int start)
         {
-            auto tracks = spotify_.searchTracks(query, pageSize, offset + page * pageSize);
+            std::vector<std::future<std::vector<SpotifyTrack>>> requests;
+            requests.reserve(static_cast<std::size_t>(pages));
 
-            if (tracks.empty())
-            {
-                break;
-            }
-
-            candidates.insert(candidates.end(), tracks.begin(), tracks.end());
-
-            if (static_cast<int>(tracks.size()) < pageSize)
-            {
-                break;
-            }
-        }
-
-        if (candidates.empty() && offset > 0)
-        {
             for (int page = 0; page < pages; ++page)
             {
-                auto tracks = spotify_.searchTracks(query, pageSize, page * pageSize);
+                const int pageOffset = start + page * pageSize;
 
-                if (tracks.empty())
+                requests.push_back(std::async(std::launch::async, [this, &query, pageSize, pageOffset]
                 {
-                    break;
-                }
-
-                candidates.insert(candidates.end(), tracks.begin(), tracks.end());
+                    return spotify_.searchTracks(query, pageSize, pageOffset);
+                }));
             }
+
+            std::vector<SpotifyTrack> tracks;
+
+            for (auto& request : requests)
+            {
+                auto page = request.get();
+                tracks.insert(tracks.end(), page.begin(), page.end());
+            }
+
+            return tracks;
+        };
+
+        candidates = fetchPages(offset);
+
+        if (candidates.empty() && offset > 0 && !spotify_.isRateLimited())
+        {
+            candidates = fetchPages(0);
         }
 
         return candidates;
@@ -469,7 +634,27 @@ namespace blitzdj
 
     std::vector<SpotifyTrack> BlitzDJ::selectFromQueries(std::size_t count, int limit)
     {
-        syncSpotifyQueue();
+        auto queueSync = std::async(std::launch::async, [this]
+        {
+            return spotify_.getQueueTracks();
+        });
+
+        bool queueSynced = false;
+
+        auto waitForQueue = [&]
+        {
+            if (queueSynced)
+            {
+                return;
+            }
+
+            queueSynced = true;
+
+            for (const auto& track : queueSync.get())
+            {
+                ai_.markQueued(track);
+            }
+        };
 
         const auto base = getSearchQuery();
         const auto first = pickQuery();
@@ -484,7 +669,11 @@ namespace blitzdj
         for (const auto& query : queries)
         {
             bool fetched = false;
-            auto selected = ai_.selectTracks(candidatesFor(query, limit, false, fetched), count);
+            const auto candidates = candidatesFor(query, limit, false, fetched);
+
+            waitForQueue();
+
+            auto selected = ai_.selectTracks(candidates, count);
 
             if (selected.empty() && !fetched)
             {
@@ -502,11 +691,35 @@ namespace blitzdj
             }
         }
 
+        waitForQueue();
         return {};
     }
 
     bool BlitzDJ::queueNextRecommendedTrack()
     {
+        std::optional<SpotifyTrack> prepared;
+
+        {
+            Lock lock(stateMutex_);
+            prepared = std::move(nextPick_);
+            nextPick_.reset();
+        }
+
+        if (prepared && ai_.scoreTrack(*prepared) > -std::numeric_limits<double>::infinity())
+        {
+            if (spotify_.queueAutomaticTrack(*prepared))
+            {
+                ai_.markQueued(*prepared);
+                return true;
+            }
+
+            if (spotify_.isRateLimited())
+            {
+                setError(spotify_.getLastError());
+                return false;
+            }
+        }
+
         const auto selected = selectFromQueries(1, config_.searchLimit);
 
         if (selected.empty())
@@ -621,6 +834,8 @@ namespace blitzdj
         config_.searchQuery = query;
         lastQueuedTrackId_.clear();
         nextAttemptAt_ = {};
+        nextPick_.reset();
+        nextPickFor_.clear();
     }
 
     std::string BlitzDJ::getSearchQuery() const

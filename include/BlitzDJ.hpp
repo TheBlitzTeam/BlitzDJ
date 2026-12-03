@@ -108,6 +108,10 @@ namespace blitzdj
 
         std::optional<SpotifyPlayback> getPlayback();
 
+        std::optional<SpotifyTrack> getUpNext() const;
+
+        bool saveProfile();
+
         std::string getLastError() const;
 
         BlitzSpotify& spotify();
@@ -145,6 +149,13 @@ namespace blitzdj
         std::unordered_map<std::string, CandidatePool> pools_;
 
         std::string currentArtist_;
+        std::string profilePath_;
+
+        std::optional<SpotifyTrack> nextPick_;
+        std::string nextPickFor_;
+
+        std::optional<SpotifyPlayback> lastPlayback_;
+        std::chrono::steady_clock::time_point lastPlaybackAt_{};
 
         std::chrono::steady_clock::time_point nextAttemptAt_{};
 
@@ -170,6 +181,15 @@ namespace blitzdj
         );
 
         void syncSpotifyQueue();
+
+        void prepareNextPick(const std::string& trackId);
+
+        void learnFromTransition(
+            const SpotifyPlayback& previous,
+            std::chrono::milliseconds elapsed
+        );
+
+        bool loadProfile();
 
         static std::string artistQuery(const std::string& artist);
 
