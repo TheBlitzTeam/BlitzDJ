@@ -44,6 +44,17 @@ int blitzdj_queue_recommendations(blitzdj_handle* handle, int count);
 void blitzdj_add_favorite_artist(blitzdj_handle* handle, const char* artist);
 void blitzdj_add_favorite_track(blitzdj_handle* handle, const char* track_id);
 
+int blitzdj_set_source(blitzdj_handle* handle, const char* source);
+char* blitzdj_source(blitzdj_handle* handle);
+int blitzdj_is_ready(blitzdj_handle* handle);
+
+int blitzdj_local_scan(blitzdj_handle* handle, const char* folder);
+int blitzdj_local_set_library_json(blitzdj_handle* handle, const char* tracks_json);
+char* blitzdj_local_library_json(blitzdj_handle* handle, int limit);
+int blitzdj_local_track_count(blitzdj_handle* handle);
+void blitzdj_set_crossfade(blitzdj_handle* handle, int milliseconds);
+int blitzdj_crossfade(blitzdj_handle* handle);
+
 char* blitzdj_last_error(blitzdj_handle* handle);
 void blitzdj_free_string(char* value);
 

@@ -1,5 +1,6 @@
 #include "BlitzDJBridge.h"
 #include "BlitzDJ.hpp"
+#include "LocalLibrary.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -8,6 +9,7 @@
 
 using blitzdj::BlitzDJ;
 using blitzdj::BlitzDJConfig;
+using blitzdj::PlaybackSource;
 using blitzdj::Json;
 using blitzdj::SpotifyTrack;
 
@@ -167,37 +169,31 @@ extern "C"
 
     int blitzdj_set_volume(blitzdj_handle* handle, int volume)
     {
-        return guarded(handle, [=](BlitzDJ& dj) { return dj.spotify().setVolume(volume) ? 1 : 0; }, 0);
+        return guarded(handle, [=](BlitzDJ& dj) { return dj.setVolume(volume) ? 1 : 0; }, 0);
     }
 
     int blitzdj_seek(blitzdj_handle* handle, int position_ms)
     {
-        return guarded(handle, [=](BlitzDJ& dj) { return dj.spotify().seek(position_ms) ? 1 : 0; }, 0);
+        return guarded(handle, [=](BlitzDJ& dj) { return dj.seek(position_ms) ? 1 : 0; }, 0);
     }
 
     int blitzdj_set_shuffle(blitzdj_handle* handle, int enabled)
     {
-        return guarded(handle, [=](BlitzDJ& dj) { return dj.spotify().setShuffle(enabled != 0) ? 1 : 0; }, 0);
+        return guarded(handle, [=](BlitzDJ& dj) { return dj.setShuffle(enabled != 0) ? 1 : 0; }, 0);
     }
 
     int blitzdj_set_repeat(blitzdj_handle* handle, const char* mode)
     {
         const auto value = safe(mode);
-        return guarded(handle, [&](BlitzDJ& dj) { return dj.spotify().setRepeat(value) ? 1 : 0; }, 0);
+        return guarded(handle, [&](BlitzDJ& dj) { return dj.setRepeat(value) ? 1 : 0; }, 0);
     }
 
     char* blitzdj_queue_json(blitzdj_handle* handle, int limit)
     {
         return guarded(handle, [=](BlitzDJ& dj)
         {
-            auto tracks = dj.spotify().getQueueTracks();
-
-            if (limit > 0 && tracks.size() > static_cast<std::size_t>(limit))
-            {
-                tracks.resize(static_cast<std::size_t>(limit));
-            }
-
-            return duplicate(tracksJson(tracks).dump());
+            const auto amount = static_cast<std::size_t>(limit > 0 ? limit : 20);
+            return duplicate(tracksJson(dj.getQueue(amount)).dump());
         }, nullptr);
     }
 
@@ -221,6 +217,7 @@ extern "C"
                 {"duration_ms", playback->durationMs},
                 {"track", trackJson(playback->track)},
                 {"auto_dj", dj.isRunning()},
+                {"source", dj.isLocal() ? "local" : "spotify"},
                 {"device", {
                     {"id", playback->device.id},
                     {"name", playback->device.name},
@@ -239,7 +236,7 @@ extern "C"
         {
             Json array = Json::array();
 
-            for (const auto& device : dj.spotify().getDevices())
+            for (const auto& device : dj.getDevices())
             {
                 array.push_back({
                     {"id", device.id},
@@ -332,6 +329,119 @@ extern "C"
     {
         const auto id = safe(track_id);
         guarded(handle, [&](BlitzDJ& dj) { dj.ai().addFavoriteTrack(id); return 0; }, 0);
+    }
+
+    int blitzdj_set_source(blitzdj_handle* handle, const char* source)
+    {
+        const auto value = safe(source);
+
+        return guarded(handle, [&](BlitzDJ& dj)
+        {
+            if (value == "local")
+            {
+                dj.setSource(PlaybackSource::Local);
+                return 1;
+            }
+
+            if (value == "spotify")
+            {
+                dj.setSource(PlaybackSource::Spotify);
+                return 1;
+            }
+
+            return 0;
+        }, 0);
+    }
+
+    char* blitzdj_source(blitzdj_handle* handle)
+    {
+        return guarded(handle, [](BlitzDJ& dj) { return duplicate(dj.isLocal() ? "local" : "spotify"); }, nullptr);
+    }
+
+    int blitzdj_is_ready(blitzdj_handle* handle)
+    {
+        return guarded(handle, [](BlitzDJ& dj) { return dj.isReady() ? 1 : 0; }, 0);
+    }
+
+    int blitzdj_local_scan(blitzdj_handle* handle, const char* folder)
+    {
+        const auto path = safe(folder);
+        return guarded(handle, [&](BlitzDJ& dj) { return static_cast<int>(dj.local().scanFolder(path)); }, -1);
+    }
+
+    int blitzdj_local_set_library_json(blitzdj_handle* handle, const char* tracks_json)
+    {
+        const auto text = safe(tracks_json);
+
+        return guarded(handle, [&](BlitzDJ& dj)
+        {
+            const Json data = Json::parse(text, nullptr, false);
+
+            if (!data.is_array())
+            {
+                return -1;
+            }
+
+            std::vector<SpotifyTrack> tracks;
+            tracks.reserve(data.size());
+
+            for (const auto& item : data)
+            {
+                if (!item.is_object())
+                {
+                    continue;
+                }
+
+                const auto path = item.value("path", std::string());
+
+                if (path.empty() || !blitzdj::isSupportedAudioFile(path))
+                {
+                    continue;
+                }
+
+                tracks.push_back(blitzdj::makeLocalTrack(
+                    path,
+                    item.value("title", std::string()),
+                    item.value("artist", std::string()),
+                    item.value("album", std::string()),
+                    item.value("duration_ms", 0)
+                ));
+            }
+
+            const auto count = static_cast<int>(tracks.size());
+            dj.local().setLibrary(std::move(tracks));
+            return count;
+        }, -1);
+    }
+
+    char* blitzdj_local_library_json(blitzdj_handle* handle, int limit)
+    {
+        return guarded(handle, [=](BlitzDJ& dj)
+        {
+            auto tracks = dj.local().getLibrary();
+
+            if (limit > 0 && tracks.size() > static_cast<std::size_t>(limit))
+            {
+                tracks.resize(static_cast<std::size_t>(limit));
+            }
+
+            return duplicate(tracksJson(tracks).dump());
+        }, nullptr);
+    }
+
+    int blitzdj_local_track_count(blitzdj_handle* handle)
+    {
+        return guarded(handle, [](BlitzDJ& dj) { return static_cast<int>(dj.local().librarySize()); }, 0);
+    }
+
+    void blitzdj_set_crossfade(blitzdj_handle* handle, int milliseconds)
+    {
+        guarded(handle, [=](BlitzDJ& dj) { dj.local().setCrossfade(milliseconds); return 0; }, 0);
+    }
+
+    int blitzdj_crossfade(blitzdj_handle* handle)
+    {
+        return guarded(handle, [](BlitzDJ& dj) { return dj.local().getCrossfade(); }, 0);
     }
 
     char* blitzdj_last_error(blitzdj_handle* handle)

@@ -102,4 +102,22 @@
         <item>Rock</item>
         <item>Lo-fi</item>
     </string-array>
+    <string name="use_local_music">Tocar músicas do celular</string>
+    <string name="music_source">Fonte de música</string>
+    <string name="source_spotify">Spotify</string>
+    <string name="source_local">Este celular</string>
+    <string name="local_description">Toca as músicas salvas no celular. Não precisa de conta do Spotify nem de caixa Bluetooth.</string>
+    <string name="local_empty">Nenhuma música encontrada no celular. Salve arquivos mp3, flac, wav ou ogg na pasta Música.</string>
+    <string name="local_permission">Permita o acesso às suas músicas para tocar aqui.</string>
+    <string name="local_refresh">Recarregar músicas</string>
+    <string name="local_hint">Toque em play para começar</string>
+    <string name="playing_local">Tocando do celular</string>
+    <string name="crossfade_value">Transição: %1$d s</string>
+    <string name="crossfade_off">Transição: desligada</string>
+    <string name="notification_local_title">BlitzDJ tocando</string>
+    <string name="notification_local_text">Músicas do celular</string>
+    <plurals name="local_songs">
+        <item quantity="one">%1$d música no celular</item>
+        <item quantity="other">%1$d músicas no celular</item>
+    </plurals>
 </resources>

@@ -3,10 +3,14 @@
 #include "BlitzDJBridge.h"
 #include "BlitzSpotify.hpp"
 #include "Crypto.hpp"
+#include "LocalDJ.hpp"
+#include "LocalLibrary.hpp"
 #include "OAuthCallbackServer.hpp"
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <fstream>
 #include <cstdio>
 #include <filesystem>
 #include <functional>
@@ -645,6 +649,295 @@ namespace
         check(log.size() == 8, "each concurrent request sent once");
     }
 
+    void writeLittle(std::ofstream& file, std::uint32_t value, int bytes)
+    {
+        for (int i = 0; i < bytes; ++i)
+        {
+            file.put(static_cast<char>((value >> (8 * i)) & 0xFF));
+        }
+    }
+
+    void writeWav(const std::filesystem::path& path, int milliseconds, double frequency, const std::string& title, const std::string& artist)
+    {
+        const std::uint32_t sampleRate = 48000;
+        const std::uint32_t samples = sampleRate * static_cast<std::uint32_t>(milliseconds) / 1000;
+        const std::uint32_t dataSize = samples * 2;
+
+        std::string info = "INFO";
+
+        auto addInfo = [&info](const std::string& key, std::string value)
+        {
+            value.push_back('\0');
+
+            if (value.size() % 2 != 0)
+            {
+                value.push_back('\0');
+            }
+
+            info += key;
+
+            for (int i = 0; i < 4; ++i)
+            {
+                info.push_back(static_cast<char>((value.size() >> (8 * i)) & 0xFF));
+            }
+
+            info += value;
+        };
+
+        addInfo("INAM", title);
+        addInfo("IART", artist);
+
+        std::ofstream file(path, std::ios::binary);
+        file.write("RIFF", 4);
+        writeLittle(file, static_cast<std::uint32_t>(4 + 8 + 16 + 8 + info.size() + 8 + dataSize), 4);
+        file.write("WAVE", 4);
+        file.write("fmt ", 4);
+        writeLittle(file, 16, 4);
+        writeLittle(file, 1, 2);
+        writeLittle(file, 1, 2);
+        writeLittle(file, sampleRate, 4);
+        writeLittle(file, sampleRate * 2, 4);
+        writeLittle(file, 2, 2);
+        writeLittle(file, 16, 2);
+        file.write("LIST", 4);
+        writeLittle(file, static_cast<std::uint32_t>(info.size()), 4);
+        file.write(info.data(), static_cast<std::streamsize>(info.size()));
+        file.write("data", 4);
+        writeLittle(file, dataSize, 4);
+
+        for (std::uint32_t i = 0; i < samples; ++i)
+        {
+            const auto value = static_cast<std::int16_t>(std::sin(2.0 * 3.14159265358979 * frequency * i / sampleRate) * 8000.0);
+            writeLittle(file, static_cast<std::uint16_t>(value), 2);
+        }
+    }
+
+    void testLocalLibrary()
+    {
+        const auto directory = std::filesystem::temp_directory_path() / "blitzdj-library-test";
+        std::filesystem::remove_all(directory);
+        std::filesystem::create_directories(directory / "Album");
+
+        writeWav(directory / "Album" / "01 - intro.wav", 500, 440.0, "Intro Song", "Wave Band");
+
+        {
+            std::ofstream mp3(directory / "tagged.mp3", std::ios::binary);
+            std::string frames;
+
+            auto frame = [&frames](const std::string& id, const std::string& text)
+            {
+                const std::string body = std::string(1, '\x03') + text;
+                frames += id;
+                frames.push_back(0);
+                frames.push_back(0);
+                frames.push_back(0);
+                frames.push_back(static_cast<char>(body.size()));
+                frames.push_back(0);
+                frames.push_back(0);
+                frames += body;
+            };
+
+            frame("TIT2", "Canção Teste");
+            frame("TPE1", std::string("Artista Um") + '\0' + "Artista Dois");
+            frame("TALB", "Disco");
+
+            const auto size = static_cast<std::uint32_t>(frames.size());
+            mp3.write("ID3\x04\x00\x00", 6);
+            mp3.put(static_cast<char>((size >> 21) & 0x7F));
+            mp3.put(static_cast<char>((size >> 14) & 0x7F));
+            mp3.put(static_cast<char>((size >> 7) & 0x7F));
+            mp3.put(static_cast<char>(size & 0x7F));
+            mp3 << frames << "not audio";
+        }
+
+        {
+            std::ofstream flac(directory / "Someone - Flac Song.flac", std::ios::binary);
+            flac.write("fLaC", 4);
+
+            const unsigned char streamInfo[18] = {0, 16, 0, 16, 0, 0, 0, 0, 0, 0, 0x0B, 0xB8, 0x00, 0x00, 0x00, 0x15, 0xF9, 0x00};
+            flac.put(0);
+            flac.put(0);
+            flac.put(0);
+            flac.put(18);
+            flac.write(reinterpret_cast<const char*>(streamInfo), 18);
+
+            std::string comments;
+            auto little = [&comments](std::uint32_t value)
+            {
+                for (int i = 0; i < 4; ++i)
+                {
+                    comments.push_back(static_cast<char>((value >> (8 * i)) & 0xFF));
+                }
+            };
+
+            little(6);
+            comments += "vendor";
+            little(1);
+            little(14);
+            comments += "ALBUM=FlacDisc";
+
+            flac.put(static_cast<char>(0x84));
+            flac.put(0);
+            flac.put(0);
+            flac.put(static_cast<char>(comments.size()));
+            flac << comments;
+        }
+
+        std::ofstream(directory / "notes.txt") << "skip";
+
+        const auto tracks = scanLocalFolder(directory.string());
+        check(tracks.size() == 3, "scan finds supported audio files only");
+
+        const SpotifyTrack* wav = nullptr;
+        const SpotifyTrack* mp3 = nullptr;
+        const SpotifyTrack* flac = nullptr;
+
+        for (const auto& track : tracks)
+        {
+            const auto path = localTrackPath(track.uri);
+
+            if (path.find(".wav") != std::string::npos) wav = &track;
+            if (path.find(".mp3") != std::string::npos) mp3 = &track;
+            if (path.find(".flac") != std::string::npos) flac = &track;
+        }
+
+        check(wav && wav->name == "Intro Song" && wav->artist == "Wave Band", "wav info tags read");
+        check(wav && std::abs(wav->durationMs - 500) <= 1, "wav duration read");
+        check(mp3 && mp3->name == "Canção Teste", "id3 utf8 title read");
+        check(mp3 && mp3->artists.size() == 2 && mp3->artist == "Artista Um, Artista Dois", "id3 multiple artists read");
+        check(mp3 && mp3->album == "Disco", "id3 album read");
+        check(flac && flac->name == "Flac Song" && flac->artist == "Someone", "filename fallback for title and artist");
+        check(flac && flac->album == "FlacDisc", "flac vorbis comment read");
+        check(flac && flac->durationMs == 30000, "flac duration from stream info");
+        check(wav && isLocalTrackUri(wav->uri) && wav->id.rfind("local-", 0) == 0, "local ids and uris");
+        check(mp3 && matchesLocalFilter(*mp3, "artista disco") && !matchesLocalFilter(*mp3, "rock"), "local filter");
+
+        std::filesystem::remove_all(directory);
+    }
+
+    void testLocalPlayback()
+    {
+        const auto directory = std::filesystem::temp_directory_path() / "blitzdj-playback-test";
+        std::filesystem::remove_all(directory);
+        std::filesystem::create_directories(directory);
+
+        writeWav(directory / "a.wav", 2000, 440.0, "Alpha", "Artist A");
+        writeWav(directory / "b.wav", 2000, 550.0, "Bravo", "Artist B");
+        writeWav(directory / "c.wav", 2000, 660.0, "Charlie", "Artist C");
+        std::ofstream(directory / "broken.mp3") << "not audio";
+
+        LocalDJConfig config;
+        config.noDevice = true;
+        config.crossfadeMs = 500;
+        config.autoDJ = false;
+        config.profilePath = (directory / "profile.json").string();
+
+        LocalDJ dj(config);
+        check(dj.initialize(), "local engine starts without device");
+        check(dj.scanFolder(directory.string()) == 4, "local library scanned");
+
+        check(dj.playTrack(localTrackUri((directory / "a.wav").string())), "local play track");
+        check(dj.getPlayback() && dj.getPlayback()->track.name == "Alpha", "local playback track");
+        check(dj.getPlayback() && std::abs(dj.getPlayback()->durationMs - 2000) <= 5, "local duration from decoder");
+
+        dj.renderOffline(500);
+        auto playback = dj.getPlayback();
+        check(playback && std::abs(playback->progressMs - 500) <= 30, "local progress advances");
+
+        check(dj.pause(), "local pause");
+        dj.renderOffline(400);
+        check(dj.getPlayback() && std::abs(dj.getPlayback()->progressMs - playback->progressMs) <= 1 && !dj.isPlaying(), "paused progress holds");
+        check(dj.play(), "local resume");
+
+        check(dj.seek(1000), "local seek");
+        check(dj.getPlayback() && std::abs(dj.getPlayback()->progressMs - 1000) <= 30, "seek position");
+
+        dj.renderOffline(600);
+        check(dj.getPlayback() && dj.getPlayback()->track.name == "Bravo", "crossfade starts next track in order");
+        check(dj.ai().getArtistAffinity("Artist A") > 0.0, "completed local track rewards artist");
+
+        dj.renderOffline(200);
+        check(dj.next(), "local next");
+        check(dj.getPlayback() && dj.getPlayback()->track.name != "Bravo", "next switches track");
+        check(dj.ai().getArtistAffinity("Artist B") < 0.0, "early local skip penalizes artist");
+        check(std::filesystem::exists(directory / "profile.json"), "local profile saved");
+
+        check(dj.previous(), "local previous");
+        check(dj.getPlayback() && dj.getPlayback()->track.name == "Bravo", "previous returns to last track");
+
+        check(dj.queueTrack(localTrackUri((directory / "c.wav").string())), "local queue");
+        check(dj.getQueue().size() == 1, "local queue listed");
+        check(dj.next() && dj.getPlayback()->track.name == "Charlie", "queued track plays next");
+        check(dj.getQueue().empty(), "queue consumed");
+
+        check(!dj.playTrack(localTrackUri((directory / "broken.mp3").string())), "broken file rejected");
+        check(!dj.getLastError().empty(), "broken file error");
+        check(dj.getPlayback() && dj.getPlayback()->track.name == "Charlie", "broken file keeps current track");
+
+        dj.setCrossfade(0);
+        check(dj.setRepeat("off"), "repeat off");
+        dj.setLibrary({});
+        dj.renderOffline(2500);
+        check(!dj.hasTrack(), "playback stops at the end of the list");
+
+        dj.scanFolder(directory.string());
+        dj.setAutoDJ(true);
+        check(dj.play(), "autodj local start");
+        check(dj.getPlayback() && dj.getPlayback()->track.name != "broken", "autodj skips unreadable picks");
+        check(dj.queueRecommended(2), "local recommendations queued");
+        check(dj.getQueue().size() == 2, "two recommendations in queue");
+
+        check(dj.setVolume(40) && dj.getVolume() == 40, "local volume");
+        check(!dj.setVolume(140), "local volume range");
+
+        dj.shutdown();
+
+        BlitzDJConfig djConfig;
+        djConfig.clientId = "client";
+        djConfig.local.noDevice = true;
+
+        BlitzDJ blitz(djConfig);
+        check(!blitz.isReady(), "spotify source needs login");
+
+        blitz.setSource(PlaybackSource::Local);
+        check(blitz.isLocal() && blitz.isReady(), "local source works without login");
+        check(blitz.local().initialize(), "local engine through dj");
+        blitz.local().scanFolder(directory.string());
+
+        check(blitz.play(), "dj routes play to local");
+        check(blitz.getPlayback() && blitz.getPlayback()->device.id == "local", "dj playback is local");
+        check(blitz.getDevices().size() == 1 && blitz.getDevices().front().type == "Local", "local device listed");
+        check(blitz.start() && blitz.isRunning(), "local autodj through dj");
+        blitz.stop();
+        check(!blitz.isRunning(), "local autodj stops");
+        check(blitz.search("charlie", 5).size() == 1, "dj routes search to local library");
+
+        blitz.setSource(PlaybackSource::Spotify);
+        check(!blitz.isLocal() && !blitz.local().isPlaying(), "switching to spotify pauses local music");
+
+        auto* handle = blitzdj_create("client", "blitzdj://callback", "");
+        check(blitzdj_set_source(handle, "local") == 1 && blitzdj_is_ready(handle) == 1, "bridge local source");
+        check(blitzdj_set_source(handle, "vinyl") == 0, "bridge rejects unknown source");
+
+        const auto library = R"([{"path":")" + (directory / "a.wav").generic_string() + R"(","title":"Phone Song","artist":"Phone Artist","duration_ms":2000},{"path":"/x/readme.txt"}])";
+        check(blitzdj_local_set_library_json(handle, library.c_str()) == 1, "bridge library from json");
+        check(blitzdj_local_track_count(handle) == 1, "bridge library count");
+
+        char* json = blitzdj_local_library_json(handle, 0);
+        check(json && std::string(json).find("Phone Artist") != std::string::npos, "bridge library json");
+        blitzdj_free_string(json);
+
+        char* source = blitzdj_source(handle);
+        check(source && std::string(source) == "local", "bridge source name");
+        blitzdj_free_string(source);
+
+        blitzdj_set_crossfade(handle, 3000);
+        check(blitzdj_crossfade(handle) == 3000, "bridge crossfade");
+        blitzdj_destroy(handle);
+
+        std::filesystem::remove_all(directory);
+    }
+
     void testCallbackServer()
     {
         check(OAuthCallbackServer::supports("http://127.0.0.1:8888/callback"), "loopback supported");
@@ -725,6 +1018,8 @@ int main()
     testLearning();
     testDJPrefetchAndLearning();
     testConcurrentRequests();
+    testLocalLibrary();
+    testLocalPlayback();
     testCallbackServer();
     testBridge();
 

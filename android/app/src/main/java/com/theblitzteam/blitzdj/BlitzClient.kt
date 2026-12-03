@@ -13,6 +13,11 @@ object BlitzClient {
     private const val KEY_QUERY = "auto_dj_query"
     private const val KEY_PARTY = "party_mode"
     private const val KEY_PROXIMITY = "proximity_connect"
+    private const val KEY_SOURCE = "music_source"
+    private const val KEY_CROSSFADE = "crossfade_ms"
+
+    const val SOURCE_SPOTIFY = "spotify"
+    const val SOURCE_LOCAL = "local"
 
     val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "BlitzDJ-Worker").apply { isDaemon = true }
@@ -54,6 +59,35 @@ object BlitzClient {
         preferences(context).edit().putBoolean(KEY_PROXIMITY, enabled).apply()
     }
 
+    fun source(context: Context): String =
+        preferences(context).getString(KEY_SOURCE, null) ?: SOURCE_SPOTIFY
+
+    fun saveSource(context: Context, source: String) {
+        preferences(context).edit().putString(KEY_SOURCE, source).apply()
+    }
+
+    fun isLocal(context: Context): Boolean = source(context) == SOURCE_LOCAL
+
+    fun crossfade(context: Context): Int =
+        preferences(context).getInt(KEY_CROSSFADE, 6000)
+
+    fun saveCrossfade(context: Context, milliseconds: Int) {
+        preferences(context).edit().putInt(KEY_CROSSFADE, milliseconds).apply()
+    }
+
+    @Volatile
+    var libraryLoaded = false
+
+    fun loadLibrary(context: Context, handle: Long): Int {
+        if (handle == 0L) {
+            return 0
+        }
+
+        val count = NativeBridge.localSetLibrary(handle, LocalMusic.libraryJson(context))
+        libraryLoaded = LocalMusic.hasPermission(context)
+        return count.coerceAtLeast(0)
+    }
+
     @Synchronized
     fun handle(context: Context): Long {
         val clientId = savedClientId(context)
@@ -76,6 +110,13 @@ object BlitzClient {
 
         if (handle != 0L) {
             NativeBridge.setSearchQuery(handle, savedQuery(context))
+            NativeBridge.setCrossfade(handle, crossfade(context))
+            NativeBridge.setSource(handle, source(context))
+            libraryLoaded = false
+
+            if (isLocal(context) && LocalMusic.hasPermission(context)) {
+                loadLibrary(context, handle)
+            }
         }
 
         return handle

@@ -99,12 +99,25 @@ else()
     FetchContent_MakeAvailable(nlohmann_json)
 endif()
 
+FetchContent_Declare(
+    miniaudio
+    GIT_REPOSITORY "https://github.com/mackron/miniaudio.git"
+    GIT_TAG "0.11.26"
+    GIT_SHALLOW TRUE
+    SOURCE_SUBDIR "blitzdj-no-cmake"
+)
+FetchContent_MakeAvailable(miniaudio)
+
+set(BLITZDJ_MINIAUDIO_DIR "${miniaudio_SOURCE_DIR}")
+
 set(BLITZDJ_PUBLIC_HEADERS
     "${BLITZDJ_INCLUDE_DIR}/BlitzDJ.hpp"
     "${BLITZDJ_INCLUDE_DIR}/BlitzAI.hpp"
     "${BLITZDJ_INCLUDE_DIR}/BlitzSpotify.hpp"
     "${BLITZDJ_INCLUDE_DIR}/HttpClient.hpp"
     "${BLITZDJ_INCLUDE_DIR}/BlitzDJBridge.h"
+    "${BLITZDJ_INCLUDE_DIR}/LocalDJ.hpp"
+    "${BLITZDJ_INCLUDE_DIR}/LocalLibrary.hpp"
 )
 
 set(BLITZDJ_CORE_SOURCES
@@ -114,7 +127,28 @@ set(BLITZDJ_CORE_SOURCES
     "${BLITZDJ_SOURCE_DIR}/BlitzDJBridge.cpp"
     "${BLITZDJ_SOURCE_DIR}/Crypto.cpp"
     "${BLITZDJ_SOURCE_DIR}/Crypto.hpp"
+    "${BLITZDJ_SOURCE_DIR}/LocalDJ.cpp"
+    "${BLITZDJ_SOURCE_DIR}/LocalLibrary.cpp"
 )
+
+if(APPLE)
+    enable_language(OBJC)
+    set(BLITZDJ_MINIAUDIO_SOURCE "${BLITZDJ_SOURCE_DIR}/audio/MiniaudioImpl.m")
+else()
+    set(BLITZDJ_MINIAUDIO_SOURCE "${BLITZDJ_SOURCE_DIR}/audio/MiniaudioImpl.c")
+endif()
+
+list(APPEND BLITZDJ_CORE_SOURCES "${BLITZDJ_MINIAUDIO_SOURCE}")
+
+set_source_files_properties("${BLITZDJ_MINIAUDIO_SOURCE}" PROPERTIES
+    INCLUDE_DIRECTORIES "${BLITZDJ_MINIAUDIO_DIR}"
+)
+
+if(APPLE)
+    set_source_files_properties("${BLITZDJ_MINIAUDIO_SOURCE}" PROPERTIES
+        COMPILE_OPTIONS "-fno-objc-arc"
+    )
+endif()
 
 if(BLITZDJ_HTTP_BACKEND STREQUAL "curl")
     find_package(CURL REQUIRED)
@@ -184,7 +218,25 @@ target_include_directories(BlitzDJCore
     PRIVATE
         "${BLITZDJ_SOURCE_DIR}"
         "${BLITZDJ_SOURCE_DIR}/platform/android"
+        "${BLITZDJ_MINIAUDIO_DIR}"
 )
+
+if(APPLE)
+    target_compile_definitions(BlitzDJCore PRIVATE MA_NO_RUNTIME_LINKING)
+    target_link_libraries(BlitzDJCore PUBLIC
+        "-framework CoreFoundation"
+        "-framework CoreAudio"
+        "-framework AudioToolbox"
+    )
+endif()
+
+if(BLITZDJ_PLATFORM STREQUAL "iOS")
+    target_link_libraries(BlitzDJCore PUBLIC "-framework AVFoundation")
+endif()
+
+if(BLITZDJ_PLATFORM STREQUAL "Linux" OR ANDROID)
+    target_link_libraries(BlitzDJCore PRIVATE ${CMAKE_DL_LIBS} m)
+endif()
 
 target_link_libraries(BlitzDJCore PUBLIC
     Threads::Threads

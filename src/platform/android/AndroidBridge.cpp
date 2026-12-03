@@ -266,6 +266,54 @@ extern "C"
         blitzdj_add_favorite_track(handleOf(handle), value.c_str());
     }
 
+    JNIEXPORT jboolean JNICALL BLITZDJ_JNI(setSource)(JNIEnv* env, jobject, jlong handle, jstring source)
+    {
+        const auto value = fromJava(env, source);
+        return flag(blitzdj_set_source(handleOf(handle), value.c_str()));
+    }
+
+    JNIEXPORT jstring JNICALL BLITZDJ_JNI(source)(JNIEnv* env, jobject, jlong handle)
+    {
+        return toJava(env, blitzdj_source(handleOf(handle)), "spotify");
+    }
+
+    JNIEXPORT jboolean JNICALL BLITZDJ_JNI(isReady)(JNIEnv*, jobject, jlong handle)
+    {
+        return flag(blitzdj_is_ready(handleOf(handle)));
+    }
+
+    JNIEXPORT jint JNICALL BLITZDJ_JNI(localScan)(JNIEnv* env, jobject, jlong handle, jstring folder)
+    {
+        const auto value = fromJava(env, folder);
+        return blitzdj_local_scan(handleOf(handle), value.c_str());
+    }
+
+    JNIEXPORT jint JNICALL BLITZDJ_JNI(localSetLibrary)(JNIEnv* env, jobject, jlong handle, jstring tracksJson)
+    {
+        const auto value = fromJava(env, tracksJson);
+        return blitzdj_local_set_library_json(handleOf(handle), value.c_str());
+    }
+
+    JNIEXPORT jstring JNICALL BLITZDJ_JNI(localLibraryJson)(JNIEnv* env, jobject, jlong handle, jint limit)
+    {
+        return toJava(env, blitzdj_local_library_json(handleOf(handle), limit), "[]");
+    }
+
+    JNIEXPORT jint JNICALL BLITZDJ_JNI(localTrackCount)(JNIEnv*, jobject, jlong handle)
+    {
+        return blitzdj_local_track_count(handleOf(handle));
+    }
+
+    JNIEXPORT void JNICALL BLITZDJ_JNI(setCrossfade)(JNIEnv*, jobject, jlong handle, jint milliseconds)
+    {
+        blitzdj_set_crossfade(handleOf(handle), milliseconds);
+    }
+
+    JNIEXPORT jint JNICALL BLITZDJ_JNI(crossfade)(JNIEnv*, jobject, jlong handle)
+    {
+        return blitzdj_crossfade(handleOf(handle));
+    }
+
     JNIEXPORT jstring JNICALL BLITZDJ_JNI(lastError)(JNIEnv* env, jobject, jlong handle)
     {
         return toJava(env, blitzdj_last_error(handleOf(handle)));

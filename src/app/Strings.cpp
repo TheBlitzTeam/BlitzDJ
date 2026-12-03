@@ -90,7 +90,21 @@ namespace blitzdj::app
             "Playing audio",
             "System output",
             "No Bluetooth speaker connected. Connect one in the system Bluetooth settings and it shows up here.",
-            "Sound"
+            "Sound",
+            "Play music from this computer",
+            "Music source",
+            "Spotify",
+            "This computer",
+            "Plays mp3, flac, wav and ogg files from a folder. No Spotify account or Bluetooth speaker needed.",
+            "%d songs found",
+            "No songs found in this folder.",
+            "Music folder",
+            "Scan folder",
+            "Scanning...",
+            "Crossfade: %d s",
+            "Crossfade: off",
+            "Playing from this computer",
+            "Press play to start your music"
         };
 
         constexpr const char* portugueseTexts[] = {
@@ -164,7 +178,21 @@ namespace blitzdj::app
             "Tocando áudio",
             "Saída do sistema",
             "Nenhuma caixa Bluetooth conectada. Conecte uma nas configurações de Bluetooth do sistema e ela aparece aqui.",
-            "Som"
+            "Som",
+            "Tocar músicas do computador",
+            "Fonte de música",
+            "Spotify",
+            "Este computador",
+            "Toca arquivos mp3, flac, wav e ogg de uma pasta. Não precisa de conta do Spotify nem de caixa Bluetooth.",
+            "%d músicas encontradas",
+            "Nenhuma música encontrada nesta pasta.",
+            "Pasta de músicas",
+            "Escanear pasta",
+            "Escaneando...",
+            "Transição: %d s",
+            "Transição: desligada",
+            "Tocando do computador",
+            "Aperte play para começar"
         };
 
         static_assert(sizeof(english) / sizeof(english[0]) == static_cast<int>(Text::Count));

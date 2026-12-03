@@ -39,6 +39,7 @@ import androidx.recyclerview.widget.RecyclerView
 import coil.load
 import com.google.android.material.bottomnavigation.BottomNavigationView
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.chip.Chip
 import com.google.android.material.chip.ChipGroup
@@ -62,6 +63,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var loginOverlay: View
     private lateinit var clientIdInput: TextInputEditText
     private lateinit var connectButton: MaterialButton
+    private lateinit var useLocalButton: MaterialButton
+    private lateinit var sourceToggle: MaterialButtonToggleGroup
+    private lateinit var localStatus: TextView
+    private lateinit var localControls: View
+    private lateinit var crossfadeLabel: TextView
+    private lateinit var crossfadeSlider: Slider
+    private lateinit var localRefreshButton: MaterialButton
     private lateinit var bottomNav: BottomNavigationView
 
     private lateinit var pagePlayer: View
@@ -151,6 +159,7 @@ class MainActivity : AppCompatActivity() {
     private var userScan = false
 
     private var authenticated = false
+    private var localMode = false
     private var hasPlayback = false
     private var playing = false
     private var shuffle = false
@@ -203,6 +212,14 @@ class MainActivity : AppCompatActivity() {
 
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
+    private val localPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            loadLocalLibrary()
+        } else {
+            localStatus.setText(R.string.local_permission)
+        }
+    }
+
     private val pollRunnable = object : Runnable {
         override fun run() {
             if (!polling) {
@@ -237,6 +254,7 @@ class MainActivity : AppCompatActivity() {
         setupAutoDj()
         setupSearch()
         setupSpeakers()
+        setupSource()
         setupLogin()
 
         speakers = SpeakerManager(this) { mainHandler.post { onSpeakersChanged() } }
@@ -408,6 +426,135 @@ class MainActivity : AppCompatActivity() {
         miniPlayPause = findViewById(R.id.miniPlayPause)
         miniNext = findViewById(R.id.miniNext)
         miniProgress = findViewById(R.id.miniProgress)
+
+        useLocalButton = findViewById(R.id.useLocalButton)
+        sourceToggle = findViewById(R.id.sourceToggle)
+        localStatus = findViewById(R.id.localStatus)
+        localControls = findViewById(R.id.localControls)
+        crossfadeLabel = findViewById(R.id.crossfadeLabel)
+        crossfadeSlider = findViewById(R.id.crossfadeSlider)
+        localRefreshButton = findViewById(R.id.localRefreshButton)
+    }
+
+    private fun isReady(): Boolean = authenticated || localMode
+
+    private fun setupSource() {
+        localMode = BlitzClient.isLocal(this)
+        renderSource()
+
+        val seconds = (BlitzClient.crossfade(this) / 1000).coerceIn(0, 12)
+        crossfadeSlider.value = seconds.toFloat()
+        renderCrossfade(seconds)
+        crossfadeSlider.setLabelFormatter { value -> "${value.toInt()} s" }
+        crossfadeSlider.addOnChangeListener { _, value, _ -> renderCrossfade(value.toInt()) }
+        crossfadeSlider.addOnSliderTouchListener(object : Slider.OnSliderTouchListener {
+            override fun onStartTrackingTouch(slider: Slider) = Unit
+
+            override fun onStopTrackingTouch(slider: Slider) {
+                val milliseconds = slider.value.toInt() * 1000
+                BlitzClient.saveCrossfade(this@MainActivity, milliseconds)
+                background({ NativeBridge.setCrossfade(it, milliseconds); true }) { }
+            }
+        })
+
+        sourceToggle.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (isChecked && !updatingControls) {
+                setSource(if (checkedId == R.id.sourceLocal) BlitzClient.SOURCE_LOCAL else BlitzClient.SOURCE_SPOTIFY)
+            }
+        }
+
+        localRefreshButton.setOnClickListener { loadLocalLibrary() }
+        useLocalButton.setOnClickListener { setSource(BlitzClient.SOURCE_LOCAL) }
+    }
+
+    private fun renderSource() {
+        updatingControls = true
+        sourceToggle.check(if (localMode) R.id.sourceLocal else R.id.sourceSpotify)
+        updatingControls = false
+
+        localControls.visibility = if (localMode) View.VISIBLE else View.GONE
+
+        if (!localMode) {
+            localStatus.setText(R.string.local_description)
+        }
+    }
+
+    private fun renderCrossfade(seconds: Int) {
+        crossfadeLabel.text = if (seconds > 0) getString(R.string.crossfade_value, seconds) else getString(R.string.crossfade_off)
+    }
+
+    private fun setSource(source: String) {
+        val local = source == BlitzClient.SOURCE_LOCAL
+
+        if (local == localMode && BlitzClient.source(this) == source) {
+            if (local) {
+                showLogin(false)
+            }
+
+            return
+        }
+
+        if (!local) {
+            AutoDJService.stop(this)
+        }
+
+        BlitzClient.saveSource(this, source)
+        localMode = local
+        hasPlayback = false
+        currentTrackId = ""
+        renderSource()
+
+        BlitzClient.executor.execute {
+            val handle = BlitzClient.handle(this)
+
+            if (handle != 0L) {
+                NativeBridge.setSource(handle, source)
+            }
+
+            mainHandler.post {
+                if (local) {
+                    showLogin(false)
+                    loadLocalLibrary()
+                } else {
+                    refreshAccount()
+                }
+
+                refreshPlayback()
+                loadQueue()
+            }
+        }
+    }
+
+    private fun loadLocalLibrary() {
+        if (!LocalMusic.hasPermission(this)) {
+            localStatus.setText(R.string.local_permission)
+            localPermission.launch(LocalMusic.permission())
+            return
+        }
+
+        BlitzClient.executor.execute {
+            val handle = BlitzClient.handle(this)
+            val count = BlitzClient.loadLibrary(this, handle)
+
+            mainHandler.post {
+                localStatus.text = if (count > 0) {
+                    resources.getQuantityString(R.plurals.local_songs, count, count)
+                } else {
+                    getString(R.string.local_empty)
+                }
+
+                if (currentPage == R.id.nav_auto_dj) {
+                    loadSuggestions()
+                }
+            }
+        }
+    }
+
+    private fun ensurePlaybackService() {
+        if (localMode) {
+            requestNotificationPermission()
+            AutoDJService.start(this, playbackOnly = true)
+        }
     }
 
     private fun setupInsets() {
@@ -690,7 +837,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateMiniPlayer() {
-        val visible = authenticated && hasPlayback && currentPage != R.id.nav_player
+        val visible = isReady() && hasPlayback && currentPage != R.id.nav_player
         miniPlayer.visibility = if (visible) View.VISIBLE else View.GONE
     }
 
@@ -742,9 +889,13 @@ class MainActivity : AppCompatActivity() {
 
             mainHandler.post {
                 authenticated = isAuthenticated
-                showLogin(!isAuthenticated)
+                showLogin(!isReady())
 
-                if (isAuthenticated) {
+                if (localMode && !BlitzClient.libraryLoaded) {
+                    loadLocalLibrary()
+                }
+
+                if (isReady()) {
                     refreshPlayback()
                     loadQueue()
                 } else if (autoLogin && !BlitzClient.autoLoginAttempted && handle != 0L) {
@@ -762,12 +913,12 @@ class MainActivity : AppCompatActivity() {
             hasPlayback = false
             currentTrackId = ""
             currentImageUrl = ""
-            showLogin(true)
+            showLogin(!localMode)
         }
     }
 
     private fun refreshPlayback() {
-        if (!authenticated || pollInFlight) {
+        if (!isReady() || pollInFlight) {
             return
         }
 
@@ -797,7 +948,7 @@ class MainActivity : AppCompatActivity() {
             progressMs = 0
             currentTrackId = ""
             trackTitle.setText(R.string.nothing_playing)
-            trackArtist.setText(R.string.open_spotify_hint)
+            trackArtist.setText(if (localMode) R.string.local_hint else R.string.open_spotify_hint)
             trackAlbum.text = ""
             playingFrom.setText(R.string.app_name)
             deviceChip.setText(R.string.devices)
@@ -832,7 +983,11 @@ class MainActivity : AppCompatActivity() {
         val deviceName = device.optString("name")
         deviceChip.text = deviceName.ifEmpty { getString(R.string.devices) }
         deviceChip.setIconResource(deviceIcon(device.optString("type")))
-        playingFrom.text = if (deviceName.isNotEmpty()) getString(R.string.playing_on, deviceName) else getString(R.string.app_name)
+        playingFrom.text = when {
+            playback.optString("source") == BlitzClient.SOURCE_LOCAL -> getString(R.string.playing_local)
+            deviceName.isNotEmpty() -> getString(R.string.playing_on, deviceName)
+            else -> getString(R.string.app_name)
+        }
 
         if (!draggingVolume && device.has("volume")) {
             volumeSlider.value = device.optInt("volume").coerceIn(0, 100).toFloat()
@@ -981,11 +1136,17 @@ class MainActivity : AppCompatActivity() {
         playing = !pause
         progressUpdatedAt = SystemClock.elapsedRealtime()
         renderPlayState()
+
+        if (!pause) {
+            ensurePlaybackService()
+        }
+
         command { if (pause) NativeBridge.pause(it) else NativeBridge.play(it) }
     }
 
     private fun playUri(uri: String) {
         if (uri.isNotEmpty()) {
+            ensurePlaybackService()
             command { NativeBridge.playTrack(it, uri) }
         }
     }
@@ -1000,7 +1161,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadQueue() {
-        if (!authenticated) {
+        if (!isReady()) {
             return
         }
 
@@ -1033,6 +1194,8 @@ class MainActivity : AppCompatActivity() {
 
                 mainHandler.post { AutoDJService.start(this) }
             }
+        } else if (localMode) {
+            background({ NativeBridge.stopAutoDJ(it); true }) { }
         } else {
             AutoDJService.stop(this)
         }
@@ -1057,7 +1220,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadSuggestions() {
-        if (!authenticated) {
+        if (!isReady()) {
             return
         }
 
@@ -1212,7 +1375,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadConnectDevices() {
-        if (!authenticated) {
+        if (!isReady()) {
             return
         }
 

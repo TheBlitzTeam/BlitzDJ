@@ -2,11 +2,13 @@
 
 #include "BlitzAI.hpp"
 #include "BlitzSpotify.hpp"
+#include "LocalDJ.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -16,6 +18,12 @@
 
 namespace blitzdj
 {
+    enum class PlaybackSource
+    {
+        Spotify,
+        Local
+    };
+
     struct BlitzDJConfig
     {
         std::string clientId;
@@ -43,6 +51,8 @@ namespace blitzdj
         bool avoidExplicit = false;
         bool followCurrentArtist = true;
         bool useListeningHistory = true;
+
+        LocalDJConfig local;
     };
 
     class BlitzDJ
@@ -108,6 +118,21 @@ namespace blitzdj
 
         std::optional<SpotifyPlayback> getPlayback();
 
+        void setSource(PlaybackSource source);
+        PlaybackSource getSource() const;
+        bool isLocal() const;
+        bool isReady() const;
+
+        LocalDJ& local();
+
+        bool setVolume(int volume);
+        bool seek(int positionMs);
+        bool setShuffle(bool enabled);
+        bool setRepeat(const std::string& mode);
+
+        std::vector<SpotifyTrack> getQueue(std::size_t limit = 20);
+        std::vector<SpotifyDevice> getDevices();
+
         std::optional<SpotifyTrack> getUpNext() const;
 
         bool saveProfile();
@@ -124,6 +149,9 @@ namespace blitzdj
 
         BlitzSpotify spotify_;
         BlitzAI ai_;
+
+        std::unique_ptr<LocalDJ> local_;
+        std::atomic<int> source_{0};
 
         std::atomic<bool> running_{false};
         std::atomic<bool> autoDJEnabled_{false};

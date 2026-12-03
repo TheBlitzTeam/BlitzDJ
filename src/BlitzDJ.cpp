@@ -31,10 +31,21 @@ namespace blitzdj
         spotify_.enableAutoDJ(config.autoDJ);
         spotify_.setSessionPath(config.sessionPath);
 
+        LocalDJConfig localConfig = config.local;
+        localConfig.autoDJ = false;
+
         if (!config.sessionPath.empty())
         {
-            profilePath_ = std::filesystem::path(config.sessionPath).replace_extension(".profile.json").string();
+            const std::filesystem::path session(config.sessionPath);
+            profilePath_ = std::filesystem::path(session).replace_extension(".profile.json").string();
+
+            if (localConfig.profilePath.empty())
+            {
+                localConfig.profilePath = (session.parent_path() / (session.stem().string() + ".local-profile.json")).string();
+            }
         }
+
+        local_ = std::make_unique<LocalDJ>(localConfig);
     }
 
     BlitzDJ::~BlitzDJ()
@@ -159,6 +170,19 @@ namespace blitzdj
 
     bool BlitzDJ::start()
     {
+        if (isLocal())
+        {
+            local_->setAutoDJ(true);
+
+            if (local_->hasTrack() || local_->play())
+            {
+                return true;
+            }
+
+            setError(local_->getLastError());
+            return false;
+        }
+
         if (running_.load())
         {
             return true;
@@ -206,6 +230,11 @@ namespace blitzdj
 
     void BlitzDJ::stop()
     {
+        if (isLocal())
+        {
+            local_->setAutoDJ(false);
+        }
+
         {
             std::lock_guard<std::mutex> lock(workerMutex_);
             running_.store(false);
@@ -238,7 +267,7 @@ namespace blitzdj
 
     void BlitzDJ::update()
     {
-        if (!autoDJEnabled_.load() || !spotify_.isAuthenticated())
+        if (isLocal() || !autoDJEnabled_.load() || !spotify_.isAuthenticated())
         {
             nextDelayMs_.store(0);
             return;
@@ -741,6 +770,11 @@ namespace blitzdj
 
     bool BlitzDJ::queueRecommendedTracks(std::size_t count)
     {
+        if (isLocal())
+        {
+            return local_->queueRecommended(std::max<std::size_t>(1, count));
+        }
+
         if (!spotify_.isAuthenticated() || count == 0)
         {
             setError("Spotify is not connected.");
@@ -772,31 +806,36 @@ namespace blitzdj
 
     bool BlitzDJ::play()
     {
-        return spotify_.play();
+        return isLocal() ? local_->play() : spotify_.play();
     }
 
     bool BlitzDJ::pause()
     {
-        return spotify_.pause();
+        return isLocal() ? local_->pause() : spotify_.pause();
     }
 
     bool BlitzDJ::resume()
     {
-        return spotify_.resume();
+        return isLocal() ? local_->play() : spotify_.resume();
     }
 
     bool BlitzDJ::skip()
     {
-        return spotify_.nextTrack();
+        return isLocal() ? local_->next() : spotify_.nextTrack();
     }
 
     bool BlitzDJ::previous()
     {
-        return spotify_.previousTrack();
+        return isLocal() ? local_->previous() : spotify_.previousTrack();
     }
 
     bool BlitzDJ::playTrack(const std::string& trackUri)
     {
+        if (isLocal())
+        {
+            return local_->playTrack(trackUri);
+        }
+
         {
             Lock lock(stateMutex_);
             lastQueuedTrackId_.clear();
@@ -807,6 +846,19 @@ namespace blitzdj
 
     bool BlitzDJ::searchAndPlay(const std::string& query)
     {
+        if (isLocal())
+        {
+            const auto found = local_->recommend(query, 1);
+
+            if (found.empty())
+            {
+                setError("No tracks were found.");
+                return false;
+            }
+
+            return local_->playTrack(found.front().uri);
+        }
+
         const auto selected = ai_.selectTracks(fetchCandidates(query, BlitzSpotify::SEARCH_PAGE_LIMIT * 2), 1);
 
         if (selected.empty())
@@ -820,7 +872,7 @@ namespace blitzdj
 
     bool BlitzDJ::queueTrack(const std::string& trackUri)
     {
-        return spotify_.addToQueue(trackUri);
+        return isLocal() ? local_->queueTrack(trackUri) : spotify_.addToQueue(trackUri);
     }
 
     void BlitzDJ::setSearchQuery(const std::string& query)
@@ -829,6 +881,8 @@ namespace blitzdj
         {
             return;
         }
+
+        local_->setFilter(query);
 
         Lock lock(stateMutex_);
         config_.searchQuery = query;
@@ -857,16 +911,21 @@ namespace blitzdj
 
     bool BlitzDJ::isRunning() const
     {
-        return running_.load();
+        return isLocal() ? local_->isAutoDJEnabled() : running_.load();
     }
 
     std::vector<SpotifyTrack> BlitzDJ::search(const std::string& query, int limit)
     {
-        return spotify_.searchTracks(query, limit);
+        return isLocal() ? local_->search(query, limit) : spotify_.searchTracks(query, limit);
     }
 
     std::vector<SpotifyTrack> BlitzDJ::recommend(const std::string& query, std::size_t count)
     {
+        if (isLocal())
+        {
+            return local_->recommend(query, count);
+        }
+
         const int limit = std::max(config_.searchLimit, static_cast<int>(count) * 3);
         bool fetched = false;
         return ai_.selectTracks(candidatesFor(query, limit, false, fetched), count);
@@ -874,11 +933,137 @@ namespace blitzdj
 
     std::optional<SpotifyPlayback> BlitzDJ::getPlayback()
     {
-        return spotify_.getPlayback();
+        return isLocal() ? local_->getPlayback() : spotify_.getPlayback();
+    }
+
+    void BlitzDJ::setSource(PlaybackSource source)
+    {
+        const auto previous = getSource();
+
+        if (previous == source)
+        {
+            return;
+        }
+
+        if (source == PlaybackSource::Local)
+        {
+            const bool wasRunning = running_.load();
+            stop();
+            source_.store(static_cast<int>(source));
+            local_->setFilter(getSearchQuery());
+
+            if (wasRunning)
+            {
+                local_->setAutoDJ(true);
+            }
+
+            return;
+        }
+
+        const bool localAutoDJ = local_->isAutoDJEnabled();
+
+        if (local_->isPlaying())
+        {
+            local_->pause();
+        }
+
+        local_->setAutoDJ(false);
+        source_.store(static_cast<int>(source));
+
+        if (localAutoDJ && spotify_.isAuthenticated())
+        {
+            start();
+        }
+    }
+
+    PlaybackSource BlitzDJ::getSource() const
+    {
+        return static_cast<PlaybackSource>(source_.load());
+    }
+
+    bool BlitzDJ::isLocal() const
+    {
+        return getSource() == PlaybackSource::Local;
+    }
+
+    bool BlitzDJ::isReady() const
+    {
+        return isLocal() || spotify_.isAuthenticated();
+    }
+
+    LocalDJ& BlitzDJ::local()
+    {
+        return *local_;
+    }
+
+    bool BlitzDJ::setVolume(int volume)
+    {
+        return isLocal() ? local_->setVolume(volume) : spotify_.setVolume(volume);
+    }
+
+    bool BlitzDJ::seek(int positionMs)
+    {
+        return isLocal() ? local_->seek(positionMs) : spotify_.seek(positionMs);
+    }
+
+    bool BlitzDJ::setShuffle(bool enabled)
+    {
+        return isLocal() ? local_->setShuffle(enabled) : spotify_.setShuffle(enabled);
+    }
+
+    bool BlitzDJ::setRepeat(const std::string& mode)
+    {
+        return isLocal() ? local_->setRepeat(mode) : spotify_.setRepeat(mode);
+    }
+
+    std::vector<SpotifyTrack> BlitzDJ::getQueue(std::size_t limit)
+    {
+        if (isLocal())
+        {
+            return local_->getQueue(limit);
+        }
+
+        auto tracks = spotify_.getQueueTracks();
+
+        if (tracks.size() > limit)
+        {
+            tracks.resize(limit);
+        }
+
+        return tracks;
+    }
+
+    std::vector<SpotifyDevice> BlitzDJ::getDevices()
+    {
+        if (!isLocal())
+        {
+            return spotify_.getDevices();
+        }
+
+        SpotifyDevice device;
+        device.id = "local";
+        device.name = "BlitzDJ";
+        device.type = "Local";
+        device.active = true;
+        device.volume = local_->getVolume();
+        return {device};
     }
 
     std::string BlitzDJ::getLastError() const
     {
+        if (isLocal())
+        {
+            const auto localError = local_->getLastError();
+
+            if (!localError.empty())
+            {
+                return localError;
+            }
+
+            Lock lock(stateMutex_);
+            return lastError_;
+        }
+
         const auto spotifyError = spotify_.getLastError();
 
         if (!spotifyError.empty())
@@ -903,7 +1088,7 @@ namespace blitzdj
 
     BlitzAI& BlitzDJ::ai()
     {
-        return ai_;
+        return isLocal() ? local_->ai() : ai_;
     }
 
     BlitzDJConfig BlitzDJ::getConfig() const

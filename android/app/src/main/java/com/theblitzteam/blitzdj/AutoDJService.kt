@@ -20,12 +20,24 @@ class AutoDJService : Service() {
             return START_NOT_STICKY
         }
 
-        val notification = buildNotification()
+        val local = BlitzClient.isLocal(this)
+        val playbackOnly = intent?.getBooleanExtra(EXTRA_PLAYBACK_ONLY, false) == true
+        val notification = buildNotification(local)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            val type = if (local) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            }
+
+            startForeground(NOTIFICATION_ID, notification, type)
         } else {
             startForeground(NOTIFICATION_ID, notification)
+        }
+
+        if (playbackOnly && local) {
+            return START_NOT_STICKY
         }
 
         BlitzClient.executor.execute {
@@ -47,7 +59,13 @@ class AutoDJService : Service() {
         val handle = BlitzClient.currentHandle()
 
         if (handle != 0L) {
-            BlitzClient.executor.execute { NativeBridge.stopAutoDJ(handle) }
+            BlitzClient.executor.execute {
+                NativeBridge.stopAutoDJ(handle)
+
+                if (BlitzClient.isLocal(this)) {
+                    NativeBridge.pause(handle)
+                }
+            }
         }
 
         super.onDestroy()
@@ -58,7 +76,7 @@ class AutoDJService : Service() {
         stopSelf()
     }
 
-    private fun buildNotification(): Notification {
+    private fun buildNotification(local: Boolean): Notification {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -95,8 +113,11 @@ class AutoDJService : Service() {
 
         return builder
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(getString(R.string.notification_title))
-            .setContentText(getString(R.string.notification_text, BlitzClient.savedQuery(this)))
+            .setContentTitle(getString(if (local) R.string.notification_local_title else R.string.notification_title))
+            .setContentText(
+                if (local) getString(R.string.notification_local_text)
+                else getString(R.string.notification_text, BlitzClient.savedQuery(this))
+            )
             .setContentIntent(openIntent)
             .setOngoing(true)
             .addAction(Notification.Action.Builder(null, getString(R.string.stop), stopIntent).build())
@@ -105,12 +126,14 @@ class AutoDJService : Service() {
 
     companion object {
         const val ACTION_STOP = "com.theblitzteam.blitzdj.STOP_AUTO_DJ"
+        const val EXTRA_PLAYBACK_ONLY = "playback_only"
 
         private const val CHANNEL_ID = "auto_dj"
         private const val NOTIFICATION_ID = 1
 
-        fun start(context: Context) {
+        fun start(context: Context, playbackOnly: Boolean = false) {
             val intent = Intent(context, AutoDJService::class.java)
+                .putExtra(EXTRA_PLAYBACK_ONLY, playbackOnly)
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)

@@ -106,4 +106,22 @@
         <item>Rock</item>
         <item>Lo-fi</item>
     </string-array>
+    <string name="use_local_music">Play music from this phone</string>
+    <string name="music_source">Music source</string>
+    <string name="source_spotify">Spotify</string>
+    <string name="source_local">This phone</string>
+    <string name="local_description">Plays the songs saved on this phone. No Spotify account or Bluetooth speaker needed.</string>
+    <string name="local_empty">No songs found on this phone. Save mp3, flac, wav or ogg files to the Music folder.</string>
+    <string name="local_permission">Allow access to your music to play it here.</string>
+    <string name="local_refresh">Reload songs</string>
+    <string name="local_hint">Press play to start your music</string>
+    <string name="playing_local">Playing from this phone</string>
+    <string name="crossfade_value">Crossfade: %1$d s</string>
+    <string name="crossfade_off">Crossfade: off</string>
+    <string name="notification_local_title">BlitzDJ is playing</string>
+    <string name="notification_local_text">Music from this phone</string>
+    <plurals name="local_songs">
+        <item quantity="one">%1$d song on this phone</item>
+        <item quantity="other">%1$d songs on this phone</item>
+    </plurals>
 </resources>

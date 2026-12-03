@@ -75,6 +75,20 @@ namespace blitzdj::app
         SystemOutput,
         NoConnectedSpeakers,
         SoundSettings,
+        UseLocalMusic,
+        MusicSource,
+        SourceSpotify,
+        SourceLocal,
+        LocalDescription,
+        LocalCount,
+        LocalEmpty,
+        LocalFolderHint,
+        LocalScan,
+        LocalScanning,
+        Crossfade,
+        CrossfadeOff,
+        PlayingLocal,
+        LocalHint,
         Count
     };
 

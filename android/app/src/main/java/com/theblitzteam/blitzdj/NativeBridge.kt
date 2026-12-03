@@ -42,5 +42,16 @@ object NativeBridge {
     external fun addFavoriteArtist(handle: Long, artist: String)
     external fun addFavoriteTrack(handle: Long, trackId: String)
 
+    external fun setSource(handle: Long, source: String): Boolean
+    external fun source(handle: Long): String
+    external fun isReady(handle: Long): Boolean
+
+    external fun localScan(handle: Long, folder: String): Int
+    external fun localSetLibrary(handle: Long, tracksJson: String): Int
+    external fun localLibraryJson(handle: Long, limit: Int): String
+    external fun localTrackCount(handle: Long): Int
+    external fun setCrossfade(handle: Long, milliseconds: Int)
+    external fun crossfade(handle: Long): Int
+
     external fun lastError(handle: Long): String
 }

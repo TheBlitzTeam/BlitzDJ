@@ -7,6 +7,8 @@ BlitzDJ is a C++17 core with a desktop app (and a terminal app), a native Androi
 ## Features
 
 - Automatic Spotify login with OAuth PKCE (no client secret needed) and saved sessions
+- Local mode: plays your own mp3, flac, wav and ogg files with miniaudio, no Spotify account or Bluetooth speaker needed
+- Local AutoDJ with crossfade, queue, shuffle, repeat and learning from skips, reading ID3, FLAC, Ogg and WAV tags
 - AutoDJ that queues new tracks before the current one ends
 - AutoDJ mixes the search query with the current artist, favorite artists and your top Spotify artists
 - Ranking based on favorite artists, top artists, artist diversity and recent history
@@ -45,6 +47,16 @@ BlitzDJ only uses endpoints that are still available to Development Mode apps af
 
 BlitzDJ asks for `user-top-read` and `user-read-recently-played` to personalize AutoDJ. Sessions created before these scopes were added keep working, but log out and log in again to enable top artists and listening history.
 
+## Local mode
+
+BlitzDJ can play music without Spotify. Pick "This computer" (desktop) or "This phone" (Android) as the music source, or press the local music button on the login screen. Bluetooth is optional: the music plays on whatever output the system is using, including the built-in speaker, headphones or a Bluetooth speaker.
+
+- Desktop: choose a folder in Speakers > Music source. The default is your Music folder.
+- Android: songs come from the phone's music library, after you allow access to audio files.
+- iOS: call `blitzdj_set_source(handle, "local")` and `blitzdj_local_scan(handle, folder)`, or pass a JSON list to `blitzdj_local_set_library_json`.
+
+Supported formats are mp3, flac, wav and ogg (Vorbis). The crossfade length goes from 0 to 12 seconds.
+
 ## Desktop
 
 ```bash
@@ -56,7 +68,7 @@ ctest --test-dir build
 
 `BlitzDJApp` is the desktop app and `BlitzDJ` is the terminal version. Both share the same login session and settings.
 
-Dependencies: CMake 3.21+, a C++17 compiler, libcurl, OpenGL, and on Linux `gio-2.0` for Bluetooth plus the X11 development packages (`xorg-dev libgl1-mesa-dev`). GLFW, Dear ImGui and stb are downloaded automatically. Use `-DBLITZDJ_BUILD_GUI=OFF` to build only the terminal app and `-DBLITZDJ_ENABLE_BLUETOOTH=OFF` to skip Bluetooth.
+Dependencies: CMake 3.21+, a C++17 compiler, libcurl, OpenGL, Git (to fetch miniaudio), and on Linux `gio-2.0` for Bluetooth plus the X11 development packages (`xorg-dev libgl1-mesa-dev`). GLFW, Dear ImGui and stb are downloaded automatically. Use `-DBLITZDJ_BUILD_GUI=OFF` to build only the terminal app and `-DBLITZDJ_ENABLE_BLUETOOTH=OFF` to skip Bluetooth.
 
 BlitzDJ ships with the TheBlitzTeam Client ID (`BLITZDJ_SPOTIFY_CLIENT_ID` in CMake, `spotifyClientId` in `android/gradle.properties`). Set `SPOTIFY_CLIENT_ID` to use your own Spotify app.
 

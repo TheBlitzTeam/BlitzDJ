@@ -72,6 +72,12 @@ namespace blitzdj::app
         Page page_ = Page::Player;
 
         bool authenticated_ = false;
+        bool localMode_ = false;
+        bool scanningLocal_ = false;
+        bool localScanned_ = false;
+        std::size_t localCount_ = 0;
+        int crossfadeSeconds_ = 6;
+        char folderBuffer_[1024] = {};
         bool loggingIn_ = false;
         std::string loginError_;
         std::string configuredRedirect_;
@@ -147,6 +153,11 @@ namespace blitzdj::app
         void cancelLogin();
         void finishManualLogin();
         void logout();
+
+        bool ready() const;
+        void setSource(bool local);
+        void scanLocal();
+        void drawSourceCard(float width);
 
         void refreshPlayback();
         void loadQueue();
