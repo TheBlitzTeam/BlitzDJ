@@ -250,7 +250,7 @@ namespace blitzdj
                 env->CallVoidMethod(connection, setRequestMethod, env->NewStringUTF(request.method.c_str()));
                 env->CallVoidMethod(connection, setConnectTimeout, static_cast<jint>(10000));
                 env->CallVoidMethod(connection, setReadTimeout, timeoutMs);
-                env->CallVoidMethod(connection, setFollowRedirects, JNI_FALSE);
+                env->CallVoidMethod(connection, setFollowRedirects, request.followRedirects ? JNI_TRUE : JNI_FALSE);
                 env->CallVoidMethod(connection, setUseCaches, JNI_FALSE);
 
                 if (failed(env, response))

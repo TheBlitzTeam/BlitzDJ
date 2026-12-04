@@ -109,7 +109,8 @@ namespace blitzdj
                 curl_easy_setopt(handle_, CURLOPT_HEADERDATA, &response.retryAfterSeconds);
                 curl_easy_setopt(handle_, CURLOPT_TIMEOUT, static_cast<long>(request.timeoutSeconds));
                 curl_easy_setopt(handle_, CURLOPT_CONNECTTIMEOUT, 10L);
-                curl_easy_setopt(handle_, CURLOPT_FOLLOWLOCATION, 0L);
+                curl_easy_setopt(handle_, CURLOPT_FOLLOWLOCATION, request.followRedirects ? 1L : 0L);
+                curl_easy_setopt(handle_, CURLOPT_MAXREDIRS, 5L);
                 curl_easy_setopt(handle_, CURLOPT_NOSIGNAL, 1L);
                 curl_easy_setopt(handle_, CURLOPT_ACCEPT_ENCODING, "");
 

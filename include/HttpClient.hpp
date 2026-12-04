@@ -14,6 +14,7 @@ namespace blitzdj
         std::vector<std::pair<std::string, std::string>> headers;
         std::string body;
         int timeoutSeconds = 30;
+        bool followRedirects = false;
     };
 
     struct HttpResponse

@@ -53,5 +53,12 @@ object NativeBridge {
     external fun setCrossfade(handle: Long, milliseconds: Int)
     external fun crossfade(handle: Long): Int
 
+    external fun setAnnouncements(handle: Long, enabled: Boolean)
+    external fun setAnnouncementFrequency(handle: Long, everyTracks: Int)
+    external fun setAnnouncementLanguage(handle: Long, language: String)
+    external fun voiceStatusJson(handle: Long): String
+    external fun previewVoice(handle: Long): Boolean
+    external fun setNormalize(handle: Long, enabled: Boolean)
+
     external fun lastError(handle: Long): String
 }

@@ -9,6 +9,8 @@ BlitzDJ is a C++17 core with a desktop app (and a terminal app), a native Androi
 - Automatic Spotify login with OAuth PKCE (no client secret needed) and saved sessions
 - Local mode: plays your own mp3, flac, wav and ogg files with miniaudio, no Spotify account or Bluetooth speaker needed
 - Local AutoDJ with crossfade, queue, shuffle, repeat and learning from skips, reading ID3, FLAC, Ogg and WAV tags
+- DJ announcements with an offline male voice (Piper via sherpa-onnx): Portuguese uses "faber", English uses "ryan"
+- Better local audio: loudness normalization, equal-power crossfades, silence trimming, a master limiter and music ducking under the voice
 - AutoDJ that queues new tracks before the current one ends
 - AutoDJ mixes the search query with the current artist, favorite artists and your top Spotify artists
 - Ranking based on favorite artists, top artists, artist diversity and recent history
@@ -56,6 +58,15 @@ BlitzDJ can play music without Spotify. Pick "This computer" (desktop) or "This 
 - iOS: call `blitzdj_set_source(handle, "local")` and `blitzdj_local_scan(handle, folder)`, or pass a JSON list to `blitzdj_local_set_library_json`.
 
 Supported formats are mp3, flac, wav and ogg (Vorbis). The crossfade length goes from 0 to 12 seconds.
+
+## DJ announcements
+
+Turn on "DJ announcements" in the AutoDJ page. The voice model (about 65 MB) is downloaded once from the sherpa-onnx releases and kept next to the session file. The DJ introduces the first song with a greeting and then every song, every 2 songs or every 3 songs.
+
+- Local mode: the voice plays over the start of the next song while the music is turned down.
+- Spotify mode: the voice plays on this device and the Spotify volume is lowered through the Web API while the DJ talks, when the active device reports its volume.
+
+The voice runtime is sherpa-onnx 1.13.8. Desktop builds download it with CMake and place it next to the executables (`-DBLITZDJ_BUNDLE_VOICE=OFF` skips it), Android downloads it with Gradle into the APK, and the iOS artifact ships `sherpa-onnx.xcframework` and `onnxruntime.xcframework`, which apps must link together with `BlitzDJ.xcframework`.
 
 ## Desktop
 

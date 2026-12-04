@@ -124,4 +124,17 @@
         <item quantity="one">%1$d song on this phone</item>
         <item quantity="other">%1$d songs on this phone</item>
     </plurals>
+    <string name="announcements">DJ announcements</string>
+    <string name="announcements_description">A male voice introduces the songs, like a radio DJ.</string>
+    <string name="voice_unavailable">The DJ voice is not included in this build.</string>
+    <string name="voice_not_installed">The voice (about 65 MB) downloads when you turn this on.</string>
+    <string name="voice_downloading">Downloading the voice…</string>
+    <string name="voice_loading">Loading the voice…</string>
+    <string name="voice_ready">Male voice ready</string>
+    <string name="every_track">Every song</string>
+    <string name="every_two">Every 2 songs</string>
+    <string name="every_three">Every 3 songs</string>
+    <string name="preview_voice">Hear the voice</string>
+    <string name="balanced_volume">Balanced volume</string>
+    <string name="balanced_volume_description">Evens out loud and quiet songs and skips silence between tracks.</string>
 </resources>

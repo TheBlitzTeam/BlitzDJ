@@ -256,15 +256,27 @@ jobs:
 
       - name: Create XCFramework
         run: |
+          mkdir -p dist-xcframework
           xcodebuild -create-xcframework \
             -library dist-ios/lib/libblitzdj.a -headers dist-ios/include/blitzdj \
             -library dist-sim/lib/libblitzdj.a -headers dist-sim/include/blitzdj \
-            -output BlitzDJ.xcframework
+            -output dist-xcframework/BlitzDJ.xcframework
+
+      - name: Download voice runtime
+        env:
+          SHERPA_VERSION: "1.13.8"
+          ONNXRUNTIME_VERSION: "1.28.2"
+        run: |
+          curl -fsSL -o sherpa.zip "https://github.com/k2-fsa/sherpa-onnx/releases/download/xcframework/sherpa-onnx-v${SHERPA_VERSION}-ios-static.xcframework.zip"
+          curl -fsSL -o onnxruntime.zip "https://github.com/csukuangfj/onnxruntime-libs/releases/download/v${ONNXRUNTIME_VERSION}/onnxruntime-ios-static-xcframework-${ONNXRUNTIME_VERSION}.xcframework.zip"
+          unzip -q sherpa.zip -d dist-xcframework
+          unzip -q onnxruntime.zip -d dist-xcframework
+          ls dist-xcframework
 
       - name: Upload XCFramework
         uses: actions/upload-artifact@v4
         with:
           name: BlitzDJ-iOS-${{ env.BUILD_TYPE }}
-          path: BlitzDJ.xcframework
+          path: dist-xcframework
           if-no-files-found: error
           retention-days: 14

@@ -89,6 +89,19 @@ namespace blitzdj::app
         CrossfadeOff,
         PlayingLocal,
         LocalHint,
+        Announcements,
+        AnnouncementsDescription,
+        VoiceUnavailable,
+        VoiceNotInstalled,
+        VoiceDownloading,
+        VoiceLoading,
+        VoiceReady,
+        EveryTrack,
+        EveryTwo,
+        EveryThree,
+        PreviewVoice,
+        BalancedVolume,
+        BalancedVolumeDescription,
         Count
     };
 

@@ -26,6 +26,7 @@ namespace blitzdj::app
         const ImVec4 ON_ACCENT(0.102f, 0.075f, 0.0f, 1.0f);
         const ImVec4 TEXT_PRIMARY(0.957f, 0.957f, 0.965f, 1.0f);
         const ImVec4 TEXT_SECONDARY(0.604f, 0.612f, 0.659f, 1.0f);
+        const ImVec4 ERROR_COLOR(0.957f, 0.408f, 0.373f, 1.0f);
 
         constexpr float MAX_CONTENT_WIDTH = 640.0f;
         constexpr auto POLL_INTERVAL = std::chrono::seconds(3);
@@ -515,6 +516,19 @@ namespace blitzdj::app
 
         authenticated_ = dj_->isAuthenticated();
 
+        announcements_ = settings_.value("announcements", false);
+        announcementFrequency_ = std::clamp(settings_.value("announcement_frequency", 1), 1, 3);
+        normalize_ = settings_.value("normalize", true);
+
+        dj_->setAnnouncementLanguage(isPortuguese() ? "pt" : "en");
+        dj_->setAnnouncementFrequency(announcementFrequency_);
+        dj_->local().setNormalize(normalize_);
+
+        if (announcements_)
+        {
+            dj_->setAnnouncements(true);
+        }
+
         const auto folder = settings_.value("local_folder", std::string());
         std::snprintf(folderBuffer_, sizeof(folderBuffer_), "%s", folder.empty() ? defaultMusicFolder().u8string().c_str() : folder.c_str());
         crossfadeSeconds_ = std::clamp(settings_.value("crossfade_ms", 6000) / 1000, 0, 12);
@@ -644,6 +658,10 @@ namespace blitzdj::app
         settings_["source"] = localMode_ ? "local" : "spotify";
         settings_["local_folder"] = std::string(folderBuffer_);
         settings_["crossfade_ms"] = crossfadeSeconds_ * 1000;
+
+        settings_["announcements"] = announcements_;
+        settings_["announcement_frequency"] = announcementFrequency_;
+        settings_["normalize"] = normalize_;
 
         settings_["party_mode"] = partyMode_;
         settings_["proximity_connect"] = proximityConnect_;
@@ -1962,6 +1980,9 @@ namespace blitzdj::app
 
         endCard();
 
+        ImGui::Dummy(ImVec2(0, unit * 0.6f));
+        drawVoiceCard(width);
+
         ImGui::Dummy(ImVec2(0, unit * 0.8f));
         ImGui::PushFont(fonts_.title);
         ImGui::TextColored(TEXT_PRIMARY, "%s", tr(Text::Suggestions));
@@ -1988,6 +2009,108 @@ namespace blitzdj::app
         }
 
         ImGui::Dummy(ImVec2(0, unit));
+    }
+
+    void App::drawVoiceCard(float width)
+    {
+        const float unit = ImGui::GetFontSize();
+
+        if (!beginCard("voice_settings", width))
+        {
+            endCard();
+            return;
+        }
+
+        const float inner = ImGui::GetContentRegionAvail().x;
+        const float lineEnd = ImGui::GetCursorPosX() + inner;
+        const bool available = VoiceEngine::runtimeAvailable();
+
+        ImGui::PushFont(fonts_.title);
+        ImGui::TextColored(TEXT_PRIMARY, "%s", tr(Text::Announcements));
+        ImGui::PopFont();
+        ImGui::SameLine(lineEnd - ImGui::GetFrameHeight() * 1.8f);
+
+        if (toggle("voice_enable", announcements_) && available)
+        {
+            announcements_ = !announcements_;
+            saveSettings();
+
+            const bool enabled = announcements_;
+            network_.post([this, enabled] { dj_->setAnnouncements(enabled); });
+        }
+
+        ImGui::PushFont(fonts_.small);
+        wrappedText(tr(Text::AnnouncementsDescription), TEXT_SECONDARY, inner);
+
+        std::string status;
+        auto statusColor = TEXT_SECONDARY;
+
+        switch (dj_->getVoiceState())
+        {
+            case VoiceState::Unavailable: status = tr(Text::VoiceUnavailable); break;
+            case VoiceState::NotInstalled: status = tr(Text::VoiceNotInstalled); break;
+            case VoiceState::Downloading: status = tr(Text::VoiceDownloading); statusColor = ACCENT; break;
+            case VoiceState::Loading: status = tr(Text::VoiceLoading); statusColor = ACCENT; break;
+            case VoiceState::Installed:
+            case VoiceState::Ready: status = tr(Text::VoiceReady); statusColor = ACCENT; break;
+            case VoiceState::Error: status = dj_->getVoiceError(); statusColor = ERROR_COLOR; break;
+        }
+
+        ImGui::Dummy(ImVec2(0, unit * 0.2f));
+        wrappedText(status.c_str(), statusColor, inner);
+        ImGui::PopFont();
+
+        if (available)
+        {
+            ImGui::Dummy(ImVec2(0, unit * 0.3f));
+
+            const std::pair<int, Text> options[] = {
+                {1, Text::EveryTrack},
+                {2, Text::EveryTwo},
+                {3, Text::EveryThree}
+            };
+
+            for (std::size_t i = 0; i < 3; ++i)
+            {
+                if (i > 0)
+                {
+                    ImGui::SameLine(0, unit * 0.5f);
+                }
+
+                if (chip(tr(options[i].second), announcementFrequency_ == options[i].first))
+                {
+                    announcementFrequency_ = options[i].first;
+                    dj_->setAnnouncementFrequency(announcementFrequency_);
+                    saveSettings();
+                }
+            }
+
+            ImGui::Dummy(ImVec2(0, unit * 0.4f));
+
+            if (pillButton(tr(Text::PreviewVoice), false, inner, unit * 2.6f))
+            {
+                command([](BlitzDJ& dj) { return dj.previewVoice(); }, nullptr, false);
+            }
+        }
+
+        ImGui::Dummy(ImVec2(0, unit * 0.6f));
+        ImGui::PushFont(fonts_.title);
+        ImGui::TextColored(TEXT_PRIMARY, "%s", tr(Text::BalancedVolume));
+        ImGui::PopFont();
+        ImGui::SameLine(lineEnd - ImGui::GetFrameHeight() * 1.8f);
+
+        if (toggle("normalize_enable", normalize_))
+        {
+            normalize_ = !normalize_;
+            dj_->local().setNormalize(normalize_);
+            saveSettings();
+        }
+
+        ImGui::PushFont(fonts_.small);
+        wrappedText(tr(Text::BalancedVolumeDescription), TEXT_SECONDARY, inner);
+        ImGui::PopFont();
+
+        endCard();
     }
 
     void App::drawSearch(float width)

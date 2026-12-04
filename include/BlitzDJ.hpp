@@ -2,7 +2,9 @@
 
 #include "BlitzAI.hpp"
 #include "BlitzSpotify.hpp"
+#include "Announcer.hpp"
 #include "LocalDJ.hpp"
+#include "VoiceEngine.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -53,6 +55,12 @@ namespace blitzdj
         bool useListeningHistory = true;
 
         LocalDJConfig local;
+
+        std::string dataPath;
+        std::string announcementLanguage = "en";
+        bool announcements = false;
+        int announcementFrequency = 1;
+        int duckPercent = 35;
     };
 
     class BlitzDJ
@@ -133,6 +141,23 @@ namespace blitzdj
         std::vector<SpotifyTrack> getQueue(std::size_t limit = 20);
         std::vector<SpotifyDevice> getDevices();
 
+        void setAnnouncements(bool enabled);
+        bool announcementsEnabled() const;
+
+        void setAnnouncementFrequency(int everyTracks);
+        int getAnnouncementFrequency() const;
+
+        void setAnnouncementLanguage(const std::string& language);
+        std::string getAnnouncementLanguage() const;
+
+        VoiceState getVoiceState() const;
+        std::string getVoiceError() const;
+
+        bool previewVoice();
+
+        VoiceEngine& voice();
+        Announcer& announcer();
+
         std::optional<SpotifyTrack> getUpNext() const;
 
         bool saveProfile();
@@ -152,6 +177,12 @@ namespace blitzdj
 
         std::unique_ptr<LocalDJ> local_;
         std::atomic<int> source_{0};
+
+        std::unique_ptr<VoiceEngine> voice_;
+        std::unique_ptr<Announcer> announcer_;
+
+        int duckRestoreVolume_ = -1;
+        std::chrono::steady_clock::time_point duckRestoreAt_{};
 
         std::atomic<bool> running_{false};
         std::atomic<bool> autoDJEnabled_{false};
@@ -218,6 +249,10 @@ namespace blitzdj
         );
 
         bool loadProfile();
+
+        void onLocalTrack(const SpotifyTrack& track, const std::optional<SpotifyTrack>& upNext);
+        void playSpotifyVoice(const VoiceClip& clip, const SpotifyPlayback& playback);
+        void restoreSpotifyVolume(bool force);
 
         static std::string artistQuery(const std::string& artist);
 

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
@@ -24,9 +25,17 @@ namespace blitzdj
 
         constexpr std::size_t HISTORY_LIMIT = 100;
         constexpr std::size_t AI_SAMPLE_SIZE = 300;
+        constexpr std::size_t ANALYSIS_CACHE_LIMIT = 500;
         constexpr int RESTART_THRESHOLD_MS = 3000;
-        constexpr int MONITOR_INTERVAL_MS = 100;
+        constexpr int IDLE_INTERVAL_MS = 100;
+        constexpr int ACTIVE_INTERVAL_MS = 15;
         constexpr int MAX_LOAD_ATTEMPTS = 5;
+        constexpr int MAX_LEADING_TRIM_MS = 8000;
+        constexpr int DUCK_IN_MS = 350;
+        constexpr int DUCK_OUT_MS = 900;
+        constexpr float LIMITER_THRESHOLD = 0.94f;
+        constexpr double LIMITER_RELEASE_SECONDS = 0.2;
+        constexpr double HALF_PI = 1.57079632679489661923;
 
         struct SoundDeleter
         {
@@ -46,8 +55,142 @@ namespace blitzdj
         {
             SoundPtr sound;
             SpotifyTrack track;
+
             int lengthMs = 0;
+            int endMs = 0;
             bool transitionTried = false;
+            bool analyzed = false;
+
+            float gain = 1.0f;
+            float fadeFrom = 1.0f;
+            float fadeTo = 1.0f;
+            double fadeStart = 0.0;
+            double fadeLength = 0.0;
+
+            bool fadeDone(double now) const
+            {
+                return fadeLength <= 0.0 || now - fadeStart >= fadeLength;
+            }
+
+            float fadeFactor(double now) const
+            {
+                if (fadeLength <= 0.0)
+                {
+                    return fadeTo;
+                }
+
+                const double t = std::clamp((now - fadeStart) / fadeLength, 0.0, 1.0);
+
+                if (fadeTo >= fadeFrom)
+                {
+                    return fadeFrom + (fadeTo - fadeFrom) * static_cast<float>(std::sin(t * HALF_PI));
+                }
+
+                return fadeTo + (fadeFrom - fadeTo) * static_cast<float>(std::cos(t * HALF_PI));
+            }
+
+            void startFade(double now, float target, double milliseconds)
+            {
+                fadeFrom = fadeFactor(now);
+                fadeTo = target;
+                fadeStart = now;
+                fadeLength = std::max(0.0, milliseconds);
+            }
+
+            void apply(double now) const
+            {
+                ma_sound_set_volume(sound.get(), gain * fadeFactor(now));
+            }
+        };
+
+        struct VoiceDeck
+        {
+            std::vector<float> samples;
+            ma_audio_buffer buffer{};
+            bool bufferReady = false;
+            SoundPtr sound;
+
+            ~VoiceDeck()
+            {
+                sound.reset();
+
+                if (bufferReady)
+                {
+                    ma_audio_buffer_uninit(&buffer);
+                }
+            }
+        };
+
+        struct LimiterNode
+        {
+            ma_node_base base;
+            ma_uint32 channels = 2;
+            float threshold = LIMITER_THRESHOLD;
+            float release = 0.9999f;
+            float gain = 1.0f;
+            std::atomic<bool> enabled{true};
+        };
+
+        void processLimiter(ma_node* node, const float** framesIn, ma_uint32* frameCountIn, float** framesOut, ma_uint32* frameCountOut)
+        {
+            auto* limiter = reinterpret_cast<LimiterNode*>(node);
+            const ma_uint32 frames = std::min(*frameCountIn, *frameCountOut);
+            const ma_uint32 channels = limiter->channels;
+            const float* input = framesIn[0];
+            float* output = framesOut[0];
+            const bool enabled = limiter->enabled.load(std::memory_order_relaxed);
+            float gain = limiter->gain;
+
+            for (ma_uint32 frame = 0; frame < frames; ++frame)
+            {
+                const float* in = input + frame * channels;
+                float* out = output + frame * channels;
+
+                if (!enabled)
+                {
+                    for (ma_uint32 channel = 0; channel < channels; ++channel)
+                    {
+                        out[channel] = std::clamp(in[channel], -1.0f, 1.0f);
+                    }
+
+                    continue;
+                }
+
+                float peak = 0.0f;
+
+                for (ma_uint32 channel = 0; channel < channels; ++channel)
+                {
+                    peak = std::max(peak, std::abs(in[channel]));
+                }
+
+                const float target = peak * gain > limiter->threshold && peak > 0.0f ? limiter->threshold / peak : 1.0f;
+
+                if (target < gain)
+                {
+                    gain = target;
+                }
+                else
+                {
+                    gain = std::min(target, 1.0f - (1.0f - gain) * limiter->release);
+                }
+
+                for (ma_uint32 channel = 0; channel < channels; ++channel)
+                {
+                    out[channel] = std::clamp(in[channel] * gain, -1.0f, 1.0f);
+                }
+            }
+
+            limiter->gain = gain;
+            *frameCountIn = frames;
+            *frameCountOut = frames;
+        }
+
+        ma_node_vtable limiterVtable = {
+            processLimiter,
+            nullptr,
+            1,
+            1,
+            0
         };
 
         enum class Transition
@@ -63,6 +206,12 @@ namespace blitzdj
         {
             return "Could not open " + std::filesystem::u8path(path).filename().u8string() + " (" + ma_result_description(result) + ").";
         }
+
+        struct TrackEvent
+        {
+            SpotifyTrack track;
+            std::optional<SpotifyTrack> upNext;
+        };
     }
 
     struct LocalDJ::Impl
@@ -74,6 +223,9 @@ namespace blitzdj
         mutable std::recursive_mutex mutex;
 
         std::unique_ptr<ma_engine> engine;
+        std::unique_ptr<ma_sound_group> musicGroup;
+        std::unique_ptr<ma_sound_group> voiceGroup;
+        std::unique_ptr<LimiterNode> limiter;
         bool initialized = false;
 
         std::vector<SpotifyTrack> library;
@@ -86,6 +238,10 @@ namespace blitzdj
         std::deque<SpotifyTrack> queue;
         std::deque<SpotifyTrack> history;
         std::unordered_set<std::string> broken;
+        std::optional<SpotifyTrack> planned;
+
+        std::vector<std::unique_ptr<VoiceDeck>> voices;
+        bool ducked = false;
 
         std::string sequenceAnchor;
 
@@ -93,12 +249,25 @@ namespace blitzdj
         bool shuffle = false;
         std::string repeat = "off";
         bool autoDJ = true;
+        bool normalize = true;
         int volume = 100;
         int crossfadeMs = 6000;
 
         std::string lastError;
 
         std::mt19937 random{std::random_device{}()};
+
+        std::unordered_map<std::string, TrackAnalysis> analyses;
+        std::deque<std::string> analysisOrder;
+        std::deque<SpotifyTrack> analysisQueue;
+        std::unordered_set<std::string> analysisPending;
+        std::mutex analysisMutex;
+        std::condition_variable analysisWake;
+        std::thread analyzer;
+
+        std::vector<TrackEvent> events;
+        TrackListener listener;
+        std::mutex listenerMutex;
 
         std::thread monitor;
         std::atomic<bool> running{false};
@@ -109,6 +278,7 @@ namespace blitzdj
             : config(std::move(value))
         {
             autoDJ = config.autoDJ;
+            normalize = config.normalize;
             volume = std::clamp(config.volume, 0, 100);
             crossfadeMs = std::max(0, config.crossfadeMs);
         }
@@ -116,6 +286,11 @@ namespace blitzdj
         void setError(const std::string& message)
         {
             lastError = message;
+        }
+
+        double now() const
+        {
+            return engine ? static_cast<double>(ma_engine_get_time_in_milliseconds(engine.get())) : 0.0;
         }
 
         void rebuildIndex()
@@ -127,6 +302,8 @@ namespace blitzdj
                 index[library[i].uri] = i;
                 index[library[i].id] = i;
             }
+
+            planned.reset();
         }
 
         std::optional<SpotifyTrack> find(const std::string& key) const
@@ -187,6 +364,110 @@ namespace blitzdj
             return static_cast<int>(seconds * 1000.0f);
         }
 
+        AnalysisOptions analysisOptions() const
+        {
+            AnalysisOptions options;
+            options.targetDb = config.targetLoudnessDb;
+            return options;
+        }
+
+        void storeAnalysis(const std::string& id, const TrackAnalysis& analysis)
+        {
+            if (analyses.count(id) == 0)
+            {
+                analysisOrder.push_back(id);
+            }
+
+            analyses[id] = analysis;
+
+            while (analysisOrder.size() > ANALYSIS_CACHE_LIMIT)
+            {
+                analyses.erase(analysisOrder.front());
+                analysisOrder.pop_front();
+            }
+        }
+
+        void requestAnalysis(const SpotifyTrack& track)
+        {
+            if (track.id.empty() || analyses.count(track.id) != 0)
+            {
+                return;
+            }
+
+            if (config.noDevice)
+            {
+                storeAnalysis(track.id, analyzeTrack(localTrackPath(track.uri), analysisOptions()));
+                return;
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(analysisMutex);
+
+                if (!analysisPending.insert(track.id).second)
+                {
+                    return;
+                }
+
+                analysisQueue.push_back(track);
+            }
+
+            analysisWake.notify_one();
+        }
+
+        void applyAnalysis(Deck& deck, const TrackAnalysis& analysis)
+        {
+            deck.analyzed = true;
+
+            if (!analysis.valid)
+            {
+                return;
+            }
+
+            deck.gain = normalize ? static_cast<float>(decibelsToGain(analysis.gainDb)) : 1.0f;
+
+            if (config.trimSilence && analysis.endMs > 0 && deck.lengthMs > 0)
+            {
+                deck.endMs = std::min(deck.lengthMs, analysis.endMs);
+            }
+        }
+
+        void analyzerLoop()
+        {
+            while (running.load())
+            {
+                SpotifyTrack track;
+
+                {
+                    std::unique_lock<std::mutex> lock(analysisMutex);
+                    analysisWake.wait(lock, [this] { return !running.load() || !analysisQueue.empty(); });
+
+                    if (!running.load())
+                    {
+                        return;
+                    }
+
+                    track = analysisQueue.front();
+                    analysisQueue.pop_front();
+                }
+
+                const auto analysis = analyzeTrack(localTrackPath(track.uri), analysisOptions());
+
+                {
+                    Lock lock(mutex);
+                    storeAnalysis(track.id, analysis);
+
+                    if (current && current->track.id == track.id && !current->analyzed)
+                    {
+                        applyAnalysis(*current, analysis);
+                        current->apply(now());
+                    }
+                }
+
+                std::lock_guard<std::mutex> lock(analysisMutex);
+                analysisPending.erase(track.id);
+            }
+        }
+
         std::optional<Deck> load(const SpotifyTrack& track)
         {
             const auto path = localTrackPath(track.uri);
@@ -197,9 +478,9 @@ namespace blitzdj
 
 #ifdef _WIN32
             const auto widePath = std::filesystem::u8path(path).wstring();
-            const ma_result result = ma_sound_init_from_file_w(engine.get(), widePath.c_str(), flags, nullptr, nullptr, sound.get());
+            const ma_result result = ma_sound_init_from_file_w(engine.get(), widePath.c_str(), flags, musicGroup.get(), nullptr, sound.get());
 #else
-            const ma_result result = ma_sound_init_from_file(engine.get(), path.c_str(), flags, nullptr, nullptr, sound.get());
+            const ma_result result = ma_sound_init_from_file(engine.get(), path.c_str(), flags, musicGroup.get(), nullptr, sound.get());
 #endif
 
             if (result != MA_SUCCESS)
@@ -215,9 +496,8 @@ namespace blitzdj
             deck.track = track;
 
             float seconds = 0.0f;
-            const bool knownLength = track.durationMs > 0;
 
-            if (!knownLength && ma_sound_get_length_in_seconds(deck.sound.get(), &seconds) == MA_SUCCESS && seconds > 0.0f)
+            if (track.durationMs <= 0 && ma_sound_get_length_in_seconds(deck.sound.get(), &seconds) == MA_SUCCESS && seconds > 0.0f)
             {
                 deck.lengthMs = static_cast<int>(seconds * 1000.0f);
             }
@@ -226,9 +506,45 @@ namespace blitzdj
                 deck.lengthMs = track.durationMs;
             }
 
+            deck.endMs = deck.lengthMs;
             deck.track.durationMs = deck.lengthMs;
+
+            const auto cached = analyses.find(track.id);
+
+            if (cached != analyses.end())
+            {
+                applyAnalysis(deck, cached->second);
+            }
+            else
+            {
+                requestAnalysis(track);
+                const auto computed = analyses.find(track.id);
+
+                if (computed != analyses.end())
+                {
+                    applyAnalysis(deck, computed->second);
+                }
+            }
+
             ma_sound_set_looping(deck.sound.get(), repeat == "track" ? MA_TRUE : MA_FALSE);
             return deck;
+        }
+
+        int leadingTrim(const Deck& deck) const
+        {
+            if (!config.trimSilence)
+            {
+                return 0;
+            }
+
+            const auto found = analyses.find(deck.track.id);
+
+            if (found == analyses.end() || !found->second.valid)
+            {
+                return 0;
+            }
+
+            return std::clamp(found->second.startMs, 0, MAX_LEADING_TRIM_MS);
         }
 
         std::vector<SpotifyTrack> selectSmart(std::vector<SpotifyTrack> pool, std::size_t count, const std::string& avoid)
@@ -289,19 +605,8 @@ namespace blitzdj
             return *options[pick(random)];
         }
 
-        std::optional<SpotifyTrack> pickNext(bool userAction)
+        std::optional<SpotifyTrack> chooseFromLibrary(bool userAction)
         {
-            while (!queue.empty())
-            {
-                auto track = queue.front();
-                queue.pop_front();
-
-                if (broken.count(track.id) == 0)
-                {
-                    return track;
-                }
-            }
-
             const auto pool = candidates();
 
             if (pool.empty())
@@ -363,6 +668,58 @@ namespace blitzdj
             }
 
             return pool[position];
+        }
+
+        bool plannedUsable() const
+        {
+            if (!planned || broken.count(planned->id) != 0 || index.count(planned->id) == 0)
+            {
+                return false;
+            }
+
+            return !current || planned->id != current->track.id;
+        }
+
+        std::optional<SpotifyTrack> pickNext(bool userAction)
+        {
+            while (!queue.empty())
+            {
+                auto track = queue.front();
+                queue.pop_front();
+
+                if (broken.count(track.id) == 0)
+                {
+                    return track;
+                }
+            }
+
+            if (sequenceAnchor.empty() && plannedUsable())
+            {
+                auto track = *planned;
+                planned.reset();
+                return track;
+            }
+
+            planned.reset();
+            return chooseFromLibrary(userAction);
+        }
+
+        std::optional<SpotifyTrack> peekNext()
+        {
+            for (const auto& track : queue)
+            {
+                if (broken.count(track.id) == 0)
+                {
+                    return track;
+                }
+            }
+
+            if (!plannedUsable())
+            {
+                planned = chooseFromLibrary(false);
+            }
+
+            return planned;
         }
 
         void learn(const Deck& deck, Transition transition)
@@ -444,9 +801,26 @@ namespace blitzdj
             if (fadeMs > 0 && ma_sound_is_playing(deck.sound.get()))
             {
                 ma_sound_set_looping(deck.sound.get(), MA_FALSE);
-                ma_sound_set_fade_in_milliseconds(deck.sound.get(), -1.0f, 0.0f, static_cast<ma_uint64>(fadeMs));
+                deck.startFade(now(), 0.0f, fadeMs);
                 fading.push_back(std::move(deck));
             }
+        }
+
+        void announce()
+        {
+            if (!current)
+            {
+                return;
+            }
+
+            const auto upNext = peekNext();
+
+            if (upNext)
+            {
+                requestAnalysis(*upNext);
+            }
+
+            events.push_back(TrackEvent{current->track, upNext});
         }
 
         bool advance(Transition transition, std::optional<SpotifyTrack> requested = std::nullopt)
@@ -524,10 +898,19 @@ namespace blitzdj
                 current.reset();
             }
 
-            if (fadeMs > 0)
+            const int trim = leadingTrim(*next);
+
+            if (trim > 0)
             {
-                ma_sound_set_fade_in_milliseconds(next->sound.get(), 0.0f, 1.0f, static_cast<ma_uint64>(fadeMs));
+                ma_sound_seek_to_pcm_frame(next->sound.get(), static_cast<ma_uint64>(trim) * ma_engine_get_sample_rate(engine.get()) / 1000);
             }
+
+            const double time = now();
+            next->fadeFrom = fadeMs > 0 ? 0.0f : 1.0f;
+            next->fadeTo = 1.0f;
+            next->fadeStart = time;
+            next->fadeLength = fadeMs;
+            next->apply(time);
 
             ma_sound_start(next->sound.get());
 
@@ -542,7 +925,31 @@ namespace blitzdj
             current = std::move(next);
             paused = false;
             lastError.clear();
+            announce();
             return true;
+        }
+
+        void stopVoices()
+        {
+            voices.clear();
+
+            if (ducked && musicGroup)
+            {
+                ma_sound_group_set_fade_in_milliseconds(musicGroup.get(), -1.0f, 1.0f, DUCK_OUT_MS);
+                ducked = false;
+            }
+        }
+
+        bool fadesActive() const
+        {
+            const double time = now();
+
+            if (current && !current->fadeDone(time))
+            {
+                return true;
+            }
+
+            return !fading.empty() || !voices.empty() || ducked;
         }
 
         void tick()
@@ -554,35 +961,85 @@ namespace blitzdj
                 return;
             }
 
-            fading.erase(std::remove_if(fading.begin(), fading.end(), [](const Deck& deck)
+            const double time = now();
+
+            fading.erase(std::remove_if(fading.begin(), fading.end(), [time](Deck& deck)
             {
-                return !ma_sound_is_playing(deck.sound.get()) ||
+                const bool finished = !ma_sound_is_playing(deck.sound.get()) ||
                     ma_sound_at_end(deck.sound.get()) ||
-                    ma_sound_get_current_fade_volume(deck.sound.get()) <= 0.001f;
+                    (deck.fadeDone(time) && deck.fadeTo <= 0.0f);
+
+                if (!finished)
+                {
+                    deck.apply(time);
+                }
+
+                return finished;
             }), fading.end());
+
+            voices.erase(std::remove_if(voices.begin(), voices.end(), [](const std::unique_ptr<VoiceDeck>& voice)
+            {
+                return ma_sound_at_end(voice->sound.get()) || !ma_sound_is_playing(voice->sound.get());
+            }), voices.end());
+
+            if (voices.empty() && ducked)
+            {
+                ma_sound_group_set_fade_in_milliseconds(musicGroup.get(), -1.0f, 1.0f, DUCK_OUT_MS);
+                ducked = false;
+            }
 
             if (!current || paused)
             {
                 return;
             }
 
+            current->apply(time);
+
             if (repeat == "track")
             {
                 return;
             }
 
-            const int length = current->lengthMs;
+            const int end = current->endMs > 0 ? current->endMs : current->lengthMs;
             const int position = cursorMs(*current);
 
-            if (!current->transitionTried && crossfadeMs > 0 && length > crossfadeMs * 2 && length - position <= crossfadeMs)
+            if (!current->transitionTried && crossfadeMs > 0 && end > crossfadeMs * 2 && end - position <= crossfadeMs)
             {
                 advance(Transition::Crossfade);
                 return;
             }
 
-            if (ma_sound_at_end(current->sound.get()) || !ma_sound_is_playing(current->sound.get()))
+            const bool reachedAudibleEnd = end > 0 && end < current->lengthMs && position >= end;
+
+            if (reachedAudibleEnd || ma_sound_at_end(current->sound.get()) || !ma_sound_is_playing(current->sound.get()))
             {
                 advance(Transition::End);
+            }
+        }
+
+        void dispatch()
+        {
+            std::vector<TrackEvent> pending;
+            TrackListener callback;
+
+            {
+                Lock lock(mutex);
+                pending.swap(events);
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(listenerMutex);
+                callback = listener;
+            }
+
+            if (!callback)
+            {
+                return;
+            }
+
+            for (const auto& event : pending)
+            {
+                callback(event.track, event.upNext);
             }
         }
 
@@ -591,12 +1048,91 @@ namespace blitzdj
             while (running.load())
             {
                 tick();
+                dispatch();
+
+                bool active = false;
+
+                {
+                    Lock lock(mutex);
+                    active = fadesActive();
+                }
 
                 std::unique_lock<std::mutex> lock(monitorMutex);
-                wakeup.wait_for(lock, std::chrono::milliseconds(MONITOR_INTERVAL_MS), [this]
+                wakeup.wait_for(lock, std::chrono::milliseconds(active ? ACTIVE_INTERVAL_MS : IDLE_INTERVAL_MS), [this]
                 {
                     return !running.load();
                 });
+            }
+        }
+
+        bool setupGraph()
+        {
+            musicGroup = std::make_unique<ma_sound_group>();
+            voiceGroup = std::make_unique<ma_sound_group>();
+
+            if (ma_sound_group_init(engine.get(), 0, nullptr, musicGroup.get()) != MA_SUCCESS)
+            {
+                musicGroup.reset();
+                voiceGroup.reset();
+                return false;
+            }
+
+            if (ma_sound_group_init(engine.get(), 0, nullptr, voiceGroup.get()) != MA_SUCCESS)
+            {
+                ma_sound_group_uninit(musicGroup.get());
+                musicGroup.reset();
+                voiceGroup.reset();
+                return false;
+            }
+
+            const ma_uint32 channels = ma_engine_get_channels(engine.get());
+            limiter = std::make_unique<LimiterNode>();
+            limiter->channels = channels;
+            limiter->enabled.store(config.limiter);
+
+            const double releaseFrames = LIMITER_RELEASE_SECONDS * ma_engine_get_sample_rate(engine.get());
+            limiter->release = static_cast<float>(std::exp(-1.0 / std::max(1.0, releaseFrames)));
+
+            ma_node_config nodeConfig = ma_node_config_init();
+            nodeConfig.vtable = &limiterVtable;
+            nodeConfig.pInputChannels = &channels;
+            nodeConfig.pOutputChannels = &channels;
+
+            if (ma_node_init(ma_engine_get_node_graph(engine.get()), &nodeConfig, nullptr, &limiter->base) != MA_SUCCESS)
+            {
+                limiter.reset();
+                return true;
+            }
+
+            ma_node_attach_output_bus(&limiter->base, 0, ma_engine_get_endpoint(engine.get()), 0);
+            ma_node_attach_output_bus(musicGroup.get(), 0, &limiter->base, 0);
+            ma_node_attach_output_bus(voiceGroup.get(), 0, &limiter->base, 0);
+            return true;
+        }
+
+        void teardownGraph()
+        {
+            current.reset();
+            fading.clear();
+            voices.clear();
+            ducked = false;
+
+            if (voiceGroup)
+            {
+                ma_sound_group_uninit(voiceGroup.get());
+                voiceGroup.reset();
+            }
+
+            if (musicGroup)
+            {
+                ma_sound_group_uninit(musicGroup.get());
+                musicGroup.reset();
+            }
+
+            if (limiter)
+            {
+                ma_node_uninit(&limiter->base, nullptr);
+                limiter.reset();
             }
         }
     };
@@ -625,6 +1161,7 @@ namespace blitzdj
         engineConfig.noDevice = impl_->config.noDevice ? MA_TRUE : MA_FALSE;
         engineConfig.channels = impl_->config.channels;
         engineConfig.sampleRate = impl_->config.sampleRate;
+        engineConfig.defaultVolumeSmoothTimeInPCMFrames = impl_->config.sampleRate / 100;
 
         auto engine = std::make_unique<ma_engine>();
         const ma_result result = ma_engine_init(&engineConfig, engine.get());
@@ -636,6 +1173,15 @@ namespace blitzdj
         }
 
         impl_->engine = std::move(engine);
+
+        if (!impl_->setupGraph())
+        {
+            ma_engine_uninit(impl_->engine.get());
+            impl_->engine.reset();
+            impl_->setError("Could not set up the audio mixer.");
+            return false;
+        }
+
         ma_engine_set_volume(impl_->engine.get(), static_cast<float>(impl_->volume) / 100.0f);
         impl_->initialized = true;
         impl_->lastError.clear();
@@ -644,6 +1190,7 @@ namespace blitzdj
         {
             impl_->running.store(true);
             impl_->monitor = std::thread([this] { impl_->monitorLoop(); });
+            impl_->analyzer = std::thread([this] { impl_->analyzerLoop(); });
         }
 
         return true;
@@ -658,20 +1205,26 @@ namespace blitzdj
 
         {
             std::lock_guard<std::mutex> lock(impl_->monitorMutex);
+            std::lock_guard<std::mutex> analysisLock(impl_->analysisMutex);
             impl_->running.store(false);
         }
 
         impl_->wakeup.notify_all();
+        impl_->analysisWake.notify_all();
 
         if (impl_->monitor.joinable())
         {
             impl_->monitor.join();
         }
 
+        if (impl_->analyzer.joinable())
+        {
+            impl_->analyzer.join();
+        }
+
         Lock lock(impl_->mutex);
 
-        impl_->current.reset();
-        impl_->fading.clear();
+        impl_->teardownGraph();
 
         if (impl_->engine)
         {
@@ -747,26 +1300,34 @@ namespace blitzdj
 
     bool LocalDJ::play()
     {
-        Lock lock(impl_->mutex);
+        bool result = false;
 
-        if (!initialize())
         {
-            return false;
+            Lock lock(impl_->mutex);
+
+            if (!initialize())
+            {
+                return false;
+            }
+
+            if (impl_->current && impl_->paused)
+            {
+                impl_->current->apply(impl_->now());
+                ma_sound_start(impl_->current->sound.get());
+                impl_->paused = false;
+                return true;
+            }
+
+            if (impl_->current)
+            {
+                return true;
+            }
+
+            result = impl_->advance(Transition::Start);
         }
 
-        if (impl_->current && impl_->paused)
-        {
-            ma_sound_start(impl_->current->sound.get());
-            impl_->paused = false;
-            return true;
-        }
-
-        if (impl_->current)
-        {
-            return true;
-        }
-
-        return impl_->advance(Transition::Start);
+        impl_->dispatch();
+        return result;
     }
 
     bool LocalDJ::pause()
@@ -781,6 +1342,7 @@ namespace blitzdj
 
         ma_sound_stop(impl_->current->sound.get());
         impl_->fading.clear();
+        impl_->stopVoices();
         impl_->paused = true;
         return true;
     }
@@ -790,66 +1352,88 @@ namespace blitzdj
         Lock lock(impl_->mutex);
         impl_->current.reset();
         impl_->fading.clear();
+        impl_->stopVoices();
         impl_->paused = false;
         return true;
     }
 
     bool LocalDJ::next()
     {
-        Lock lock(impl_->mutex);
+        bool result = false;
 
-        if (!initialize())
         {
-            return false;
+            Lock lock(impl_->mutex);
+
+            if (!initialize())
+            {
+                return false;
+            }
+
+            result = impl_->advance(impl_->current ? Transition::Skip : Transition::Start);
         }
 
-        return impl_->advance(impl_->current ? Transition::Skip : Transition::Start);
+        impl_->dispatch();
+        return result;
     }
 
     bool LocalDJ::previous()
     {
-        Lock lock(impl_->mutex);
+        bool result = false;
 
-        if (!initialize())
         {
-            return false;
+            Lock lock(impl_->mutex);
+
+            if (!initialize())
+            {
+                return false;
+            }
+
+            if (impl_->current && impl_->cursorMs(*impl_->current) > RESTART_THRESHOLD_MS)
+            {
+                return seek(0);
+            }
+
+            if (impl_->history.size() < 2)
+            {
+                return impl_->current ? seek(0) : false;
+            }
+
+            impl_->history.pop_back();
+            const auto track = impl_->history.back();
+            impl_->history.pop_back();
+
+            result = impl_->advance(Transition::Direct, track);
         }
 
-        if (impl_->current && impl_->cursorMs(*impl_->current) > RESTART_THRESHOLD_MS)
-        {
-            return seek(0);
-        }
-
-        if (impl_->history.size() < 2)
-        {
-            return impl_->current ? seek(0) : false;
-        }
-
-        impl_->history.pop_back();
-        const auto track = impl_->history.back();
-        impl_->history.pop_back();
-
-        return impl_->advance(Transition::Direct, track);
+        impl_->dispatch();
+        return result;
     }
 
     bool LocalDJ::playTrack(const std::string& uriOrId)
     {
-        Lock lock(impl_->mutex);
+        bool result = false;
 
-        if (!initialize())
         {
-            return false;
+            Lock lock(impl_->mutex);
+
+            if (!initialize())
+            {
+                return false;
+            }
+
+            const auto track = impl_->find(uriOrId);
+
+            if (!track)
+            {
+                impl_->setError("This track is not in the local music library.");
+                return false;
+            }
+
+            result = impl_->advance(impl_->current ? Transition::Direct : Transition::Start, track);
         }
 
-        const auto track = impl_->find(uriOrId);
-
-        if (!track)
-        {
-            impl_->setError("This track is not in the local music library.");
-            return false;
-        }
-
-        return impl_->advance(impl_->current ? Transition::Direct : Transition::Start, track);
+        impl_->dispatch();
+        return result;
     }
 
     bool LocalDJ::queueTrack(const std::string& uriOrId)
@@ -914,6 +1498,7 @@ namespace blitzdj
     {
         Lock lock(impl_->mutex);
         impl_->shuffle = enabled;
+        impl_->planned.reset();
         return true;
     }
 
@@ -952,6 +1537,12 @@ namespace blitzdj
     void LocalDJ::setAutoDJ(bool enabled)
     {
         Lock lock(impl_->mutex);
+
+        if (impl_->autoDJ != enabled)
+        {
+            impl_->planned.reset();
+        }
+
         impl_->autoDJ = enabled;
     }
 
@@ -964,6 +1555,12 @@ namespace blitzdj
     void LocalDJ::setFilter(const std::string& filter)
     {
         Lock lock(impl_->mutex);
+
+        if (impl_->filter != filter)
+        {
+            impl_->planned.reset();
+        }
+
         impl_->filter = filter;
     }
 
@@ -1088,13 +1685,13 @@ namespace blitzdj
         return impl_->current.has_value();
     }
 
-    void LocalDJ::renderOffline(int milliseconds)
+    std::vector<float> LocalDJ::renderOffline(int milliseconds)
     {
-        Lock lock(impl_->mutex);
+        std::vector<float> output;
 
-        if (!impl_->initialized || !impl_->config.noDevice)
+        if (!impl_->config.noDevice || !isInitialized())
         {
-            return;
+            return output;
         }
 
         const ma_uint32 channels = std::max<ma_uint32>(1, impl_->config.channels);
@@ -1102,14 +1699,152 @@ namespace blitzdj
         std::vector<float> buffer(static_cast<std::size_t>(chunk * channels));
 
         ma_uint64 remaining = static_cast<ma_uint64>(std::max(0, milliseconds)) * impl_->config.sampleRate / 1000;
+        output.reserve(static_cast<std::size_t>(remaining * channels));
 
         while (remaining > 0)
         {
             const ma_uint64 frames = std::min(chunk, remaining);
-            ma_engine_read_pcm_frames(impl_->engine.get(), buffer.data(), frames, nullptr);
+
+            {
+                Lock lock(impl_->mutex);
+                ma_uint64 read = 0;
+                ma_engine_read_pcm_frames(impl_->engine.get(), buffer.data(), frames, &read);
+                output.insert(output.end(), buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(frames * channels));
+            }
+
             remaining -= frames;
             impl_->tick();
+            impl_->dispatch();
         }
+
+        return output;
+    }
+
+    std::optional<SpotifyTrack> LocalDJ::getUpNext()
+    {
+        Lock lock(impl_->mutex);
+        return impl_->peekNext();
+    }
+
+    void LocalDJ::setTrackListener(TrackListener listener)
+    {
+        std::lock_guard<std::mutex> lock(impl_->listenerMutex);
+        impl_->listener = std::move(listener);
+    }
+
+    bool LocalDJ::playVoice(const VoiceClip& clip)
+    {
+        Lock lock(impl_->mutex);
+
+        if (clip.samples.empty() || clip.sampleRate <= 0)
+        {
+            impl_->setError("The DJ voice clip is empty.");
+            return false;
+        }
+
+        if (!initialize())
+        {
+            return false;
+        }
+
+        auto voice = std::make_unique<VoiceDeck>();
+        voice->samples = clip.samples;
+
+        ma_audio_buffer_config bufferConfig = ma_audio_buffer_config_init(
+            ma_format_f32,
+            1,
+            static_cast<ma_uint64>(voice->samples.size()),
+            voice->samples.data(),
+            nullptr
+        );
+        bufferConfig.sampleRate = static_cast<ma_uint32>(clip.sampleRate);
+
+        if (ma_audio_buffer_init(&bufferConfig, &voice->buffer) != MA_SUCCESS)
+        {
+            impl_->setError("Could not prepare the DJ voice.");
+            return false;
+        }
+
+        voice->bufferReady = true;
+        voice->sound.reset(new ma_sound);
+
+        if (ma_sound_init_from_data_source(impl_->engine.get(), &voice->buffer, MA_SOUND_FLAG_NO_SPATIALIZATION, impl_->voiceGroup.get(), voice->sound.get()) != MA_SUCCESS)
+        {
+            delete voice->sound.release();
+            impl_->setError("Could not play the DJ voice.");
+            return false;
+        }
+
+        if (impl_->current && !impl_->paused)
+        {
+            ma_sound_group_set_fade_in_milliseconds(impl_->musicGroup.get(), -1.0f, std::clamp(impl_->config.duckLevel, 0.0f, 1.0f), DUCK_IN_MS);
+            impl_->ducked = true;
+        }
+
+        ma_sound_start(voice->sound.get());
+        impl_->voices.push_back(std::move(voice));
+        impl_->wakeup.notify_all();
+        return true;
+    }
+
+    bool LocalDJ::isVoicePlaying() const
+    {
+        Lock lock(impl_->mutex);
+        return !impl_->voices.empty();
+    }
+
+    float LocalDJ::getMusicLevel() const
+    {
+        Lock lock(impl_->mutex);
+
+        if (!impl_->musicGroup)
+        {
+            return 1.0f;
+        }
+
+        return ma_sound_group_get_current_fade_volume(impl_->musicGroup.get());
+    }
+
+    void LocalDJ::setNormalize(bool enabled)
+    {
+        Lock lock(impl_->mutex);
+        impl_->normalize = enabled;
+
+        if (impl_->current)
+        {
+            const auto found = impl_->analyses.find(impl_->current->track.id);
+
+            if (found != impl_->analyses.end())
+            {
+                impl_->applyAnalysis(*impl_->current, found->second);
+            }
+
+            if (!enabled)
+            {
+                impl_->current->gain = 1.0f;
+            }
+
+            impl_->current->apply(impl_->now());
+        }
+    }
+
+    bool LocalDJ::isNormalizeEnabled() const
+    {
+        Lock lock(impl_->mutex);
+        return impl_->normalize;
+    }
+
+    std::optional<TrackAnalysis> LocalDJ::getAnalysis(const std::string& trackId) const
+    {
+        Lock lock(impl_->mutex);
+        const auto found = impl_->analyses.find(trackId);
+
+        if (found == impl_->analyses.end())
+        {
+            return std::nullopt;
+        }
+
+        return found->second;
     }
 
     BlitzAI& LocalDJ::ai()

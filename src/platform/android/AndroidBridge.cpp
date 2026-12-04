@@ -314,6 +314,37 @@ extern "C"
         return blitzdj_crossfade(handleOf(handle));
     }
 
+    JNIEXPORT void JNICALL BLITZDJ_JNI(setAnnouncements)(JNIEnv*, jobject, jlong handle, jboolean enabled)
+    {
+        blitzdj_set_announcements(handleOf(handle), enabled == JNI_TRUE ? 1 : 0);
+    }
+
+    JNIEXPORT void JNICALL BLITZDJ_JNI(setAnnouncementFrequency)(JNIEnv*, jobject, jlong handle, jint everyTracks)
+    {
+        blitzdj_set_announcement_frequency(handleOf(handle), everyTracks);
+    }
+
+    JNIEXPORT void JNICALL BLITZDJ_JNI(setAnnouncementLanguage)(JNIEnv* env, jobject, jlong handle, jstring language)
+    {
+        const auto value = fromJava(env, language);
+        blitzdj_set_announcement_language(handleOf(handle), value.c_str());
+    }
+
+    JNIEXPORT jstring JNICALL BLITZDJ_JNI(voiceStatusJson)(JNIEnv* env, jobject, jlong handle)
+    {
+        return toJava(env, blitzdj_voice_status_json(handleOf(handle)), "{}");
+    }
+
+    JNIEXPORT jboolean JNICALL BLITZDJ_JNI(previewVoice)(JNIEnv*, jobject, jlong handle)
+    {
+        return flag(blitzdj_preview_voice(handleOf(handle)));
+    }
+
+    JNIEXPORT void JNICALL BLITZDJ_JNI(setNormalize)(JNIEnv*, jobject, jlong handle, jboolean enabled)
+    {
+        blitzdj_set_normalize(handleOf(handle), enabled == JNI_TRUE ? 1 : 0);
+    }
+
     JNIEXPORT jstring JNICALL BLITZDJ_JNI(lastError)(JNIEnv* env, jobject, jlong handle)
     {
         return toJava(env, blitzdj_last_error(handleOf(handle)));

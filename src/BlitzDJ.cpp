@@ -46,11 +46,41 @@ namespace blitzdj
         }
 
         local_ = std::make_unique<LocalDJ>(localConfig);
+
+        std::string dataPath = config.dataPath;
+
+        if (dataPath.empty())
+        {
+            dataPath = config.sessionPath.empty()
+                ? (std::filesystem::temp_directory_path() / "BlitzDJ").string()
+                : std::filesystem::path(config.sessionPath).parent_path().string();
+        }
+
+        voice_ = std::make_unique<VoiceEngine>(dataPath);
+        voice_->setLanguage(config.announcementLanguage);
+
+        announcer_ = std::make_unique<Announcer>(*voice_);
+        announcer_->setLanguage(config.announcementLanguage);
+        announcer_->setFrequency(config.announcementFrequency);
+
+        if (config.announcements)
+        {
+            announcer_->setEnabled(true);
+        }
+
+        local_->setTrackListener([this](const SpotifyTrack& track, const std::optional<SpotifyTrack>& upNext)
+        {
+            onLocalTrack(track, upNext);
+        });
     }
 
     BlitzDJ::~BlitzDJ()
     {
         stop();
+        local_->setTrackListener(nullptr);
+        local_->shutdown();
+        announcer_.reset();
+        restoreSpotifyVolume(true);
     }
 
     bool BlitzDJ::initialize()
@@ -267,6 +297,8 @@ namespace blitzdj
 
     void BlitzDJ::update()
     {
+        restoreSpotifyVolume(false);
+
         if (isLocal() || !autoDJEnabled_.load() || !spotify_.isAuthenticated())
         {
             nextDelayMs_.store(0);
@@ -285,6 +317,14 @@ namespace blitzdj
         }
 
         updateAutoDJ();
+
+        Lock lock(stateMutex_);
+
+        if (duckRestoreVolume_ >= 0)
+        {
+            const auto wait = std::chrono::duration_cast<std::chrono::milliseconds>(duckRestoreAt_ - std::chrono::steady_clock::now()).count();
+            nextDelayMs_.store(std::clamp(static_cast<int>(wait), 100, std::max(100, nextDelayMs_.load())));
+        }
     }
 
     void BlitzDJ::seedFromAccount()
@@ -388,11 +428,21 @@ namespace blitzdj
 
         auto selected = selectFromQueries(1, config_.searchLimit);
 
-        Lock lock(stateMutex_);
+        std::optional<SpotifyTrack> prepared;
 
-        if (nextPickFor_ == trackId && !selected.empty())
         {
-            nextPick_ = std::move(selected.front());
+            Lock lock(stateMutex_);
+
+            if (nextPickFor_ == trackId && !selected.empty())
+            {
+                nextPick_ = std::move(selected.front());
+                prepared = nextPick_;
+            }
+        }
+
+        if (prepared && announcer_->isEnabled())
+        {
+            announcer_->prepare(*prepared);
         }
     }
 
@@ -483,6 +533,174 @@ namespace blitzdj
         }
 
         ai_.recordPlayed(playback.track);
+
+        if (announcer_->isEnabled() && !isLocal())
+        {
+            if (auto clip = announcer_->take(playback.track.id))
+            {
+                playSpotifyVoice(*clip, playback);
+            }
+        }
+    }
+
+    void BlitzDJ::onLocalTrack(const SpotifyTrack& track, const std::optional<SpotifyTrack>& upNext)
+    {
+        if (!announcer_->isEnabled() || !isLocal())
+        {
+            return;
+        }
+
+        if (auto clip = announcer_->take(track.id))
+        {
+            local_->playVoice(*clip);
+        }
+        else if (!announcer_->hasDecided(track.id))
+        {
+            const auto id = track.id;
+
+            announcer_->announceNow(track, [this, id](const VoiceClip& clip)
+            {
+                const auto playback = local_->getPlayback();
+
+                if (playback && playback->track.id == id && playback->progressMs < 30000 && isLocal())
+                {
+                    local_->playVoice(clip);
+                }
+            });
+        }
+
+        if (upNext)
+        {
+            announcer_->prepare(*upNext);
+        }
+    }
+
+    void BlitzDJ::playSpotifyVoice(const VoiceClip& clip, const SpotifyPlayback& playback)
+    {
+        if (!local_->playVoice(clip))
+        {
+            return;
+        }
+
+        const int volume = playback.device.volume;
+
+        if (volume <= 0)
+        {
+            return;
+        }
+
+        const int ducked = std::max(5, volume * std::clamp(config_.duckPercent, 0, 100) / 100);
+
+        if (ducked >= volume || !spotify_.setVolume(ducked))
+        {
+            return;
+        }
+
+        Lock lock(stateMutex_);
+
+        if (duckRestoreVolume_ < 0)
+        {
+            duckRestoreVolume_ = volume;
+        }
+
+        duckRestoreAt_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(clip.durationMs() + 400);
+        nextDelayMs_.store(std::max(250, clip.durationMs() + 450));
+    }
+
+    void BlitzDJ::restoreSpotifyVolume(bool force)
+    {
+        int volume = -1;
+
+        {
+            Lock lock(stateMutex_);
+
+            if (duckRestoreVolume_ < 0 || (!force && std::chrono::steady_clock::now() < duckRestoreAt_))
+            {
+                return;
+            }
+
+            volume = duckRestoreVolume_;
+            duckRestoreVolume_ = -1;
+        }
+
+        spotify_.setVolume(volume);
+    }
+
+    void BlitzDJ::setAnnouncements(bool enabled)
+    {
+        announcer_->setEnabled(enabled);
+
+        if (enabled)
+        {
+            announcer_->resetSession();
+        }
+    }
+
+    bool BlitzDJ::announcementsEnabled() const
+    {
+        return announcer_->isEnabled();
+    }
+
+    void BlitzDJ::setAnnouncementFrequency(int everyTracks)
+    {
+        announcer_->setFrequency(everyTracks);
+    }
+
+    int BlitzDJ::getAnnouncementFrequency() const
+    {
+        return announcer_->getFrequency();
+    }
+
+    void BlitzDJ::setAnnouncementLanguage(const std::string& language)
+    {
+        announcer_->setLanguage(language);
+    }
+
+    std::string BlitzDJ::getAnnouncementLanguage() const
+    {
+        return announcer_->getLanguage();
+    }
+
+    VoiceState BlitzDJ::getVoiceState() const
+    {
+        return voice_->getState();
+    }
+
+    std::string BlitzDJ::getVoiceError() const
+    {
+        return voice_->getError();
+    }
+
+    bool BlitzDJ::previewVoice()
+    {
+        if (!VoiceEngine::runtimeAvailable())
+        {
+            setError(voice_->getError());
+            return false;
+        }
+
+        if (!local_->initialize())
+        {
+            setError(local_->getLastError());
+            return false;
+        }
+
+        announcer_->preview([this](const VoiceClip& clip)
+        {
+            local_->playVoice(clip);
+        });
+
+        return true;
+    }
+
+    VoiceEngine& BlitzDJ::voice()
+    {
+        return *voice_;
+    }
+
+    Announcer& BlitzDJ::announcer()
+    {
+        return *announcer_;
     }
 
     std::vector<SpotifyTrack> BlitzDJ::fetchCandidates(const std::string& query, int limit)

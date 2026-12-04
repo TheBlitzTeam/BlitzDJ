@@ -104,7 +104,20 @@ namespace blitzdj::app
             "Crossfade: %d s",
             "Crossfade: off",
             "Playing from this computer",
-            "Press play to start your music"
+            "Press play to start your music",
+            "DJ announcements",
+            "A male voice introduces the songs, like a radio DJ.",
+            "The DJ voice is not included in this build.",
+            "The voice (about 65 MB) downloads when you turn this on.",
+            "Downloading the voice...",
+            "Loading the voice...",
+            "Male voice ready",
+            "Every song",
+            "Every 2 songs",
+            "Every 3 songs",
+            "Hear the voice",
+            "Balanced volume",
+            "Evens out loud and quiet songs and skips silence between tracks."
         };
 
         constexpr const char* portugueseTexts[] = {
@@ -192,7 +205,20 @@ namespace blitzdj::app
             "Transição: %d s",
             "Transição: desligada",
             "Tocando do computador",
-            "Aperte play para começar"
+            "Aperte play para começar",
+            "Apresentações do DJ",
+            "Uma voz masculina apresenta as músicas, como um DJ de rádio.",
+            "A voz do DJ não está incluída nesta versão.",
+            "A voz (cerca de 65 MB) é baixada quando você ativar.",
+            "Baixando a voz...",
+            "Carregando a voz...",
+            "Voz masculina pronta",
+            "Toda música",
+            "A cada 2",
+            "A cada 3",
+            "Ouvir a voz",
+            "Volume equilibrado",
+            "Iguala músicas altas e baixas e pula o silêncio entre as faixas."
         };
 
         static_assert(sizeof(english) / sizeof(english[0]) == static_cast<int>(Text::Count));

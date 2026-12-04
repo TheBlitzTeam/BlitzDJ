@@ -14,6 +14,9 @@ object BlitzClient {
     private const val KEY_PARTY = "party_mode"
     private const val KEY_PROXIMITY = "proximity_connect"
     private const val KEY_SOURCE = "music_source"
+    private const val KEY_ANNOUNCEMENTS = "announcements"
+    private const val KEY_ANNOUNCEMENT_FREQUENCY = "announcement_frequency"
+    private const val KEY_NORMALIZE = "normalize"
     private const val KEY_CROSSFADE = "crossfade_ms"
 
     const val SOURCE_SPOTIFY = "spotify"
@@ -68,6 +71,33 @@ object BlitzClient {
 
     fun isLocal(context: Context): Boolean = source(context) == SOURCE_LOCAL
 
+    fun announcements(context: Context): Boolean =
+        preferences(context).getBoolean(KEY_ANNOUNCEMENTS, false)
+
+    fun saveAnnouncements(context: Context, enabled: Boolean) {
+        preferences(context).edit().putBoolean(KEY_ANNOUNCEMENTS, enabled).apply()
+    }
+
+    fun announcementFrequency(context: Context): Int =
+        preferences(context).getInt(KEY_ANNOUNCEMENT_FREQUENCY, 1).coerceIn(1, 3)
+
+    fun saveAnnouncementFrequency(context: Context, everyTracks: Int) {
+        preferences(context).edit().putInt(KEY_ANNOUNCEMENT_FREQUENCY, everyTracks).apply()
+    }
+
+    fun normalize(context: Context): Boolean =
+        preferences(context).getBoolean(KEY_NORMALIZE, true)
+
+    fun saveNormalize(context: Context, enabled: Boolean) {
+        preferences(context).edit().putBoolean(KEY_NORMALIZE, enabled).apply()
+    }
+
+    fun announcementLanguage(context: Context): String {
+        val locales = context.resources.configuration.locales
+        val language = if (locales.isEmpty) "en" else locales[0].language
+        return if (language.startsWith("pt")) "pt" else "en"
+    }
+
     fun crossfade(context: Context): Int =
         preferences(context).getInt(KEY_CROSSFADE, 6000)
 
@@ -111,6 +141,13 @@ object BlitzClient {
         if (handle != 0L) {
             NativeBridge.setSearchQuery(handle, savedQuery(context))
             NativeBridge.setCrossfade(handle, crossfade(context))
+            NativeBridge.setAnnouncementLanguage(handle, announcementLanguage(context))
+            NativeBridge.setAnnouncementFrequency(handle, announcementFrequency(context))
+            NativeBridge.setNormalize(handle, normalize(context))
+
+            if (announcements(context)) {
+                NativeBridge.setAnnouncements(handle, true)
+            }
             NativeBridge.setSource(handle, source(context))
             libraryLoaded = false
 

@@ -2,9 +2,12 @@
 
 #include "BlitzAI.hpp"
 #include "BlitzSpotify.hpp"
+#include "TrackAnalysis.hpp"
+#include "VoiceClip.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -23,9 +26,18 @@ namespace blitzdj
         bool autoDJ = true;
         bool noDevice = false;
 
+        bool normalize = true;
+        bool trimSilence = true;
+        bool limiter = true;
+
+        double targetLoudnessDb = -17.0;
+        float duckLevel = 0.3f;
+
         std::uint32_t sampleRate = 48000;
         std::uint32_t channels = 2;
     };
+
+    using TrackListener = std::function<void(const SpotifyTrack& track, const std::optional<SpotifyTrack>& upNext)>;
 
     class LocalDJ
     {
@@ -81,7 +93,20 @@ namespace blitzdj
         bool isPlaying() const;
         bool hasTrack() const;
 
-        void renderOffline(int milliseconds);
+        std::vector<float> renderOffline(int milliseconds);
+
+        std::optional<SpotifyTrack> getUpNext();
+
+        void setTrackListener(TrackListener listener);
+
+        bool playVoice(const VoiceClip& clip);
+        bool isVoicePlaying() const;
+        float getMusicLevel() const;
+
+        void setNormalize(bool enabled);
+        bool isNormalizeEnabled() const;
+
+        std::optional<TrackAnalysis> getAnalysis(const std::string& trackId) const;
 
         BlitzAI& ai();
 

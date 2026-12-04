@@ -64,6 +64,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var clientIdInput: TextInputEditText
     private lateinit var connectButton: MaterialButton
     private lateinit var useLocalButton: MaterialButton
+    private lateinit var announcementsSwitch: MaterialSwitch
+    private lateinit var voiceStatus: TextView
+    private lateinit var frequencyChips: ChipGroup
+    private lateinit var previewVoiceButton: MaterialButton
+    private lateinit var normalizeSwitch: MaterialSwitch
     private lateinit var sourceToggle: MaterialButtonToggleGroup
     private lateinit var localStatus: TextView
     private lateinit var localControls: View
@@ -255,6 +260,7 @@ class MainActivity : AppCompatActivity() {
         setupSearch()
         setupSpeakers()
         setupSource()
+        setupVoice()
         setupLogin()
 
         speakers = SpeakerManager(this) { mainHandler.post { onSpeakersChanged() } }
@@ -434,6 +440,93 @@ class MainActivity : AppCompatActivity() {
         crossfadeLabel = findViewById(R.id.crossfadeLabel)
         crossfadeSlider = findViewById(R.id.crossfadeSlider)
         localRefreshButton = findViewById(R.id.localRefreshButton)
+
+        announcementsSwitch = findViewById(R.id.announcementsSwitch)
+        voiceStatus = findViewById(R.id.voiceStatus)
+        frequencyChips = findViewById(R.id.frequencyChips)
+        previewVoiceButton = findViewById(R.id.previewVoiceButton)
+        normalizeSwitch = findViewById(R.id.normalizeSwitch)
+    }
+
+    private fun setupVoice() {
+        announcementsSwitch.isChecked = BlitzClient.announcements(this)
+        normalizeSwitch.isChecked = BlitzClient.normalize(this)
+
+        frequencyChips.check(
+            when (BlitzClient.announcementFrequency(this)) {
+                2 -> R.id.frequencyTwo
+                3 -> R.id.frequencyThree
+                else -> R.id.frequencyEvery
+            }
+        )
+
+        announcementsSwitch.setOnCheckedChangeListener { _, enabled ->
+            BlitzClient.saveAnnouncements(this, enabled)
+            background({ NativeBridge.setAnnouncements(it, enabled); true }) { refreshVoiceStatus() }
+        }
+
+        frequencyChips.setOnCheckedStateChangeListener { _, checked ->
+            val every = when (checked.firstOrNull()) {
+                R.id.frequencyTwo -> 2
+                R.id.frequencyThree -> 3
+                else -> 1
+            }
+
+            BlitzClient.saveAnnouncementFrequency(this, every)
+            background({ NativeBridge.setAnnouncementFrequency(it, every); true }) { }
+        }
+
+        previewVoiceButton.setOnClickListener {
+            if (localMode) {
+                ensurePlaybackService()
+            }
+
+            command { NativeBridge.previewVoice(it) }
+            mainHandler.postDelayed({ refreshVoiceStatus() }, 800)
+        }
+
+        normalizeSwitch.setOnCheckedChangeListener { _, enabled ->
+            BlitzClient.saveNormalize(this, enabled)
+            background({ NativeBridge.setNormalize(it, enabled); true }) { }
+        }
+    }
+
+    private fun refreshVoiceStatus() {
+        BlitzClient.executor.execute {
+            val handle = BlitzClient.currentHandle()
+            val status = if (handle != 0L) JSONObject(NativeBridge.voiceStatusJson(handle)) else JSONObject()
+
+            mainHandler.post { renderVoiceStatus(status) }
+        }
+    }
+
+    private fun renderVoiceStatus(status: JSONObject) {
+        val available = status.optBoolean("available", false)
+        val state = status.optString("state")
+
+        announcementsSwitch.isEnabled = available
+        frequencyChips.visibility = if (available) View.VISIBLE else View.GONE
+        previewVoiceButton.visibility = if (available) View.VISIBLE else View.GONE
+
+        val busy = state == "downloading" || state == "loading"
+        val ready = state == "ready" || state == "installed"
+
+        voiceStatus.text = when {
+            !available -> getString(R.string.voice_unavailable)
+            state == "downloading" -> getString(R.string.voice_downloading)
+            state == "loading" -> getString(R.string.voice_loading)
+            ready -> getString(R.string.voice_ready)
+            state == "error" -> status.optString("error")
+            else -> getString(R.string.voice_not_installed)
+        }
+
+        voiceStatus.setTextColor(
+            ContextCompat.getColor(this, if (busy || ready) R.color.accent else R.color.text_secondary)
+        )
+
+        if (busy && currentPage == R.id.nav_auto_dj) {
+            mainHandler.postDelayed({ refreshVoiceStatus() }, 1500)
+        }
     }
 
     private fun isReady(): Boolean = authenticated || localMode
@@ -820,7 +913,10 @@ class MainActivity : AppCompatActivity() {
 
         when (id) {
             R.id.nav_player -> loadQueue()
-            R.id.nav_auto_dj -> if (suggestionAdapter.isEmpty()) loadSuggestions()
+            R.id.nav_auto_dj -> {
+                if (suggestionAdapter.isEmpty()) loadSuggestions()
+                refreshVoiceStatus()
+            }
             R.id.nav_speakers -> {
                 refreshSpeakers()
                 loadConnectDevices()

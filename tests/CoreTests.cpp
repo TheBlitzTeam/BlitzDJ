@@ -5,6 +5,12 @@
 #include "Crypto.hpp"
 #include "LocalDJ.hpp"
 #include "LocalLibrary.hpp"
+#include "TrackAnalysis.hpp"
+#include "Announcer.hpp"
+#include "VoiceEngine.hpp"
+#include "voice/Archive.hpp"
+
+#include <bzlib.h>
 #include "OAuthCallbackServer.hpp"
 
 #include <atomic>
@@ -938,6 +944,462 @@ namespace
         std::filesystem::remove_all(directory);
     }
 
+    struct ToneSegment
+    {
+        int milliseconds = 0;
+        double frequency = 440.0;
+        double amplitude = 0.0;
+    };
+
+    void writeWavSegments(const std::filesystem::path& path, const std::vector<ToneSegment>& segments)
+    {
+        const std::uint32_t sampleRate = 48000;
+        std::vector<std::int16_t> samples;
+
+        for (const auto& segment : segments)
+        {
+            const auto count = sampleRate * static_cast<std::uint32_t>(segment.milliseconds) / 1000;
+
+            for (std::uint32_t i = 0; i < count; ++i)
+            {
+                const double value = std::sin(2.0 * 3.14159265358979 * segment.frequency * i / sampleRate) * segment.amplitude;
+                samples.push_back(static_cast<std::int16_t>(std::clamp(value, -1.0, 1.0) * 32767.0));
+            }
+        }
+
+        const auto dataSize = static_cast<std::uint32_t>(samples.size() * 2);
+        std::ofstream file(path, std::ios::binary);
+        file.write("RIFF", 4);
+        writeLittle(file, 36 + dataSize, 4);
+        file.write("WAVEfmt ", 8);
+        writeLittle(file, 16, 4);
+        writeLittle(file, 1, 2);
+        writeLittle(file, 1, 2);
+        writeLittle(file, sampleRate, 4);
+        writeLittle(file, sampleRate * 2, 4);
+        writeLittle(file, 2, 2);
+        writeLittle(file, 16, 2);
+        file.write("data", 4);
+        writeLittle(file, dataSize, 4);
+
+        for (auto sample : samples)
+        {
+            writeLittle(file, static_cast<std::uint16_t>(sample), 2);
+        }
+    }
+
+    double rms(const std::vector<float>& samples, std::size_t start, std::size_t count)
+    {
+        double sum = 0.0;
+        const auto end = std::min(samples.size(), start + count);
+
+        for (std::size_t i = start; i < end; ++i)
+        {
+            sum += static_cast<double>(samples[i]) * samples[i];
+        }
+
+        return end > start ? std::sqrt(sum / static_cast<double>(end - start)) : 0.0;
+    }
+
+    float peakOf(const std::vector<float>& samples)
+    {
+        float peak = 0.0f;
+
+        for (float value : samples)
+        {
+            peak = std::max(peak, std::abs(value));
+        }
+
+        return peak;
+    }
+
+    void testAudioEngine()
+    {
+        const auto directory = std::filesystem::temp_directory_path() / "blitzdj-audio-test";
+        std::filesystem::remove_all(directory);
+        std::filesystem::create_directories(directory);
+
+        writeWavSegments(directory / "alpha loud.wav", {{4000, 330.0, 0.9}});
+        writeWavSegments(directory / "bravo quiet.wav", {{1000, 0.0, 0.0}, {3000, 523.0, 0.08}, {1500, 0.0, 0.0}});
+        writeWavSegments(directory / "charlie loud.wav", {{4000, 392.0, 0.9}});
+
+        const auto loud = analyzeTrack((directory / "alpha loud.wav").string());
+        const auto quiet = analyzeTrack((directory / "bravo quiet.wav").string());
+
+        check(loud.valid && quiet.valid, "tracks analyzed");
+        check(std::abs(quiet.startMs - 1000) <= 60, "leading silence detected");
+        check(std::abs(quiet.endMs - 4000) <= 60, "trailing silence detected");
+        check(loud.gainDb < 0.0 && quiet.gainDb > 0.0, "loud tracks cut and quiet tracks boosted");
+        check(std::abs((loud.loudnessDb + loud.gainDb) - (quiet.loudnessDb + quiet.gainDb)) < 1.5, "normalized loudness matches");
+
+        LocalDJConfig config;
+        config.noDevice = true;
+        config.autoDJ = false;
+        config.crossfadeMs = 1000;
+        config.channels = 1;
+
+        LocalDJ dj(config);
+        check(dj.initialize(), "audio engine starts");
+        dj.scanFolder(directory.string());
+
+        std::vector<std::pair<std::string, std::string>> events;
+
+        dj.setTrackListener([&events](const SpotifyTrack& track, const std::optional<SpotifyTrack>& upNext)
+        {
+            events.emplace_back(track.name, upNext ? upNext->name : std::string());
+        });
+
+        check(dj.play(), "audio engine plays");
+        check(!events.empty() && events.back().first == "alpha loud" && events.back().second == "bravo quiet", "listener gets track and up next");
+        check(dj.getUpNext() && dj.getUpNext()->name == "bravo quiet", "up next is planned");
+
+        const auto first = dj.renderOffline(2500);
+        check(peakOf(first) <= 0.95f, "limiter and gain keep loud track below full scale");
+
+        const auto overlap = dj.renderOffline(1000);
+        check(dj.getPlayback() && dj.getPlayback()->track.name == "bravo quiet", "crossfade starts up next");
+        check(dj.getPlayback() && dj.getPlayback()->progressMs >= 1000, "leading silence skipped");
+
+        const double before = rms(first, 2000 * 48, 400 * 48);
+        const double middle = rms(overlap, 400 * 48, 200 * 48);
+        check(middle > before * 0.85 && middle < before * 1.25, "equal power crossfade keeps level");
+
+        dj.renderOffline(1500);
+        const auto beforeVoice = dj.getMusicLevel();
+
+        VoiceClip clip;
+        clip.sampleRate = 22050;
+
+        for (int i = 0; i < 22050; ++i)
+        {
+            clip.samples.push_back(static_cast<float>(std::sin(2.0 * 3.14159265358979 * 200.0 * i / 22050.0) * 0.8));
+        }
+
+        check(dj.playVoice(clip) && dj.isVoicePlaying(), "voice starts");
+        const auto withVoice = dj.renderOffline(600);
+        check(beforeVoice > 0.99f && dj.getMusicLevel() < 0.4f, "music ducks under the voice");
+        check(peakOf(withVoice) <= 0.95f, "limiter keeps voice and music below full scale");
+
+        dj.renderOffline(1800);
+        check(!dj.isVoicePlaying() && dj.getMusicLevel() > 0.99f, "music level restores after the voice");
+
+        check(dj.getPlayback() && dj.getPlayback()->track.name == "charlie loud", "trailing silence starts next track early");
+
+        dj.shutdown();
+        std::filesystem::remove_all(directory);
+    }
+
+    void tarEntry(std::string& tar, const std::string& name, char type, const std::string& data)
+    {
+        std::string header(512, '\0');
+        std::copy(name.begin(), name.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(name.size(), 100)), header.begin());
+
+        char octal[16];
+        std::snprintf(octal, sizeof(octal), "%011o", static_cast<unsigned>(data.size()));
+        std::copy(octal, octal + 11, header.begin() + 124);
+        std::copy(octal, octal + 7, header.begin() + 100);
+        header[156] = type;
+        std::copy(std::string("ustar").begin(), std::string("ustar").end(), header.begin() + 257);
+
+        tar += header;
+        tar += data;
+        tar.append((512 - data.size() % 512) % 512, '\0');
+    }
+
+    std::string compressBz2(const std::string& data)
+    {
+        std::string output(data.size() + data.size() / 50 + 1024, '\0');
+        auto length = static_cast<unsigned int>(output.size());
+        BZ2_bzBuffToBuffCompress(&output[0], &length, const_cast<char*>(data.data()), static_cast<unsigned int>(data.size()), 9, 0, 0);
+        output.resize(length);
+        return output;
+    }
+
+    void testArchive()
+    {
+        const auto directory = std::filesystem::temp_directory_path() / "blitzdj-archive-test";
+        std::filesystem::remove_all(directory);
+        std::filesystem::create_directories(directory);
+
+        const std::string longName = "voice/" + std::string(120, 'x') + ".txt";
+
+        std::string tar;
+        tarEntry(tar, "./voice/", '5', "");
+        tarEntry(tar, "voice/model.onnx", '0', "model-bytes");
+        tarEntry(tar, "././@LongLink", 'L', longName + std::string(1, '\0'));
+        tarEntry(tar, longName.substr(0, 100), '0', "long");
+        tar.append(1024, '\0');
+
+        std::string error;
+        check(extractTarBz2(compressBz2(tar), directory.string(), error), "tar.bz2 extracts");
+        check(error.empty(), "no extraction error");
+
+        std::ifstream model(directory / "voice" / "model.onnx");
+        std::string content;
+        std::getline(model, content);
+        check(content == "model-bytes", "file content extracted");
+        check(std::filesystem::exists(directory / longName), "gnu long names extracted");
+
+        std::string evil;
+        tarEntry(evil, "../evil.txt", '0', "x");
+        evil.append(1024, '\0');
+        check(!extractTarBz2(compressBz2(evil), directory.string(), error), "unsafe paths rejected");
+        check(!std::filesystem::exists(directory.parent_path() / "evil.txt"), "unsafe file not written");
+
+        check(!extractTarBz2("not bzip2", directory.string(), error), "damaged archive rejected");
+
+        std::filesystem::remove_all(directory);
+    }
+
+    void testVoiceInstall()
+    {
+        const auto directory = std::filesystem::temp_directory_path() / "blitzdj-voice-test";
+        std::filesystem::remove_all(directory);
+
+        const auto model = VoiceEngine::modelFor("pt-BR");
+        check(model.id == "pt_BR-faber-medium", "portuguese uses the faber voice");
+        check(VoiceEngine::modelFor("en").id == "en_US-ryan-medium", "english uses the ryan voice");
+        check(model.archiveUrl.find("vits-piper-pt_BR-faber-medium.tar.bz2") != std::string::npos, "voice url");
+
+        std::string tar;
+        tarEntry(tar, model.folder + "/" + model.model, '0', "onnx");
+        tarEntry(tar, model.folder + "/tokens.txt", '0', "a 1");
+        tar.append(1024, '\0');
+        const auto archive = compressBz2(tar);
+
+        std::vector<HttpRequest> log;
+        int calls = 0;
+
+        VoiceEngine voice(directory.string());
+        voice.setLanguage("pt");
+        voice.setHttpClient(std::make_unique<FakeHttpClient>(log, [&](const HttpRequest& request)
+        {
+            ++calls;
+            HttpResponse response;
+            response.statusCode = calls == 1 ? 500 : 200;
+            response.body = calls == 1 ? std::string() : archive;
+            check(request.followRedirects && request.timeoutSeconds >= 600, "voice download follows redirects with a long timeout");
+            return response;
+        }));
+
+        check(!voice.isInstalled(), "voice starts missing");
+        check(!voice.install(), "failed download reported");
+        check(voice.getState() == VoiceState::Error && voice.getError().find("500") != std::string::npos, "download error message");
+        check(voice.install(), "voice installs");
+        check(voice.isInstalled() && voice.getState() == VoiceState::Installed, "voice installed state");
+        check(voice.install() && calls == 2, "installed voice is not downloaded again");
+
+        VoiceEngine reopened(directory.string());
+        reopened.setLanguage("pt");
+        check(reopened.isInstalled(), "installed voice found again");
+
+        if (!VoiceEngine::runtimeAvailable())
+        {
+            check(reopened.getState() == VoiceState::Unavailable && !reopened.load(), "missing runtime reported");
+        }
+
+        std::filesystem::remove_all(directory);
+    }
+
+    void writeVoiceWav(const std::string& path, const VoiceClip& clip)
+    {
+        std::ofstream file(path, std::ios::binary);
+        const auto dataSize = static_cast<std::uint32_t>(clip.samples.size() * 2);
+        file.write("RIFF", 4);
+        writeLittle(file, 36 + dataSize, 4);
+        file.write("WAVEfmt ", 8);
+        writeLittle(file, 16, 4);
+        writeLittle(file, 1, 2);
+        writeLittle(file, 1, 2);
+        writeLittle(file, static_cast<std::uint32_t>(clip.sampleRate), 4);
+        writeLittle(file, static_cast<std::uint32_t>(clip.sampleRate * 2), 4);
+        writeLittle(file, 2, 2);
+        writeLittle(file, 16, 2);
+        file.write("data", 4);
+        writeLittle(file, dataSize, 4);
+
+        for (float sample : clip.samples)
+        {
+            writeLittle(file, static_cast<std::uint16_t>(static_cast<std::int16_t>(std::clamp(sample, -1.0f, 1.0f) * 32767.0f)), 2);
+        }
+    }
+
+    void testRealVoice()
+    {
+        const char* archive = std::getenv("BLITZDJ_TEST_VOICE_ARCHIVE");
+
+        if (!archive || !*archive || !VoiceEngine::runtimeAvailable())
+        {
+            return;
+        }
+
+        const auto directory = std::filesystem::temp_directory_path() / "blitzdj-real-voice";
+        std::filesystem::remove_all(directory);
+
+        VoiceEngine voice(directory.string());
+        voice.setLanguage("pt");
+        voice.setArchiveUrl(std::string("file://") + archive);
+
+        check(voice.ensureReady(), "real voice installs and loads");
+        check(voice.getState() == VoiceState::Ready, "real voice ready");
+
+        const auto clip = voice.synthesize("Boa noite! Aqui é o BlitzDJ. Agora vem Garota de Ipanema, com Tom Jobim.");
+        check(clip && clip->durationMs() > 2000 && clip->durationMs() < 15000, "real voice speaks the sentence");
+
+        if (clip)
+        {
+            float peak = 0.0f;
+
+            for (float sample : clip->samples)
+            {
+                peak = std::max(peak, std::abs(sample));
+            }
+
+            check(peak > 0.8f && peak <= 0.9f, "voice normalized");
+
+            if (const char* output = std::getenv("BLITZDJ_TEST_VOICE_OUTPUT"); output && *output)
+            {
+                writeVoiceWav(output, *clip);
+            }
+        }
+    }
+
+    void testAnnouncerPhrases()
+    {
+        SpotifyTrack track;
+        track.id = "t1";
+        track.name = "Garota de Ipanema (feat. Someone) - Remastered 2011";
+        track.artists = {"Tom Jobim", "Vinicius de Moraes", "Astrud"};
+
+        AnnouncementContext first;
+        first.first = true;
+        first.hour = 21;
+
+        const auto greeting = Announcer::phrase(track, "pt-BR", first);
+        check(greeting.rfind("Boa noite! Aqui é o BlitzDJ.", 0) == 0, "portuguese evening greeting");
+        check(greeting.find("Garota de Ipanema, de Tom Jobim e Vinicius de Moraes.") != std::string::npos, "title cleaned and two artists joined");
+
+        first.hour = 9;
+        check(Announcer::phrase(track, "en", first).rfind("Good morning! This is BlitzDJ.", 0) == 0, "english morning greeting");
+
+        AnnouncementContext regular;
+
+        for (int variant = 0; variant < Announcer::phraseCount(false); ++variant)
+        {
+            regular.variant = variant;
+            const auto text = Announcer::phrase(track, "pt", regular);
+            check(text.find("Garota de Ipanema") != std::string::npos && text.find("{") == std::string::npos, "every phrase filled");
+        }
+
+        SpotifyTrack untitled;
+        untitled.id = "t2";
+        untitled.name = "Instrumental";
+        check(Announcer::phrase(untitled, "en", regular).find("by") == std::string::npos, "phrase without artist");
+
+        SpotifyTrack empty;
+        empty.id = "t3";
+        check(Announcer::phrase(empty, "en", regular).empty(), "no phrase without title");
+
+        const auto directory = std::filesystem::temp_directory_path() / "blitzdj-announcer-test";
+        std::filesystem::remove_all(directory);
+
+        VoiceEngine voice(directory.string());
+        voice.setArchiveUrl("file:///blitzdj-missing-voice.tar.bz2");
+
+        Announcer announcer(voice);
+        announcer.setFrequency(3);
+        announcer.setEnabled(true);
+
+        std::vector<bool> decisions;
+
+        for (int i = 0; i < 6; ++i)
+        {
+            SpotifyTrack item;
+            item.id = "track-" + std::to_string(i);
+            item.name = "Song " + std::to_string(i);
+            announcer.prepare(item);
+            announcer.prepare(item);
+            decisions.push_back(announcer.hasDecided(item.id));
+        }
+
+        announcer.waitIdle();
+        check(std::all_of(decisions.begin(), decisions.end(), [](bool value) { return value; }), "every prepared track decided once");
+        check(!announcer.isPrepared("track-0"), "no clip without a voice");
+        check(announcer.getFrequency() == 3, "frequency stored");
+
+        announcer.setEnabled(false);
+        SpotifyTrack late;
+        late.id = "late";
+        late.name = "Late";
+        announcer.prepare(late);
+        check(!announcer.hasDecided("late"), "disabled announcer ignores tracks");
+
+        std::filesystem::remove_all(directory);
+    }
+
+    void testRealAnnouncements()
+    {
+        const char* archive = std::getenv("BLITZDJ_TEST_VOICE_ARCHIVE");
+
+        if (!archive || !*archive || !VoiceEngine::runtimeAvailable())
+        {
+            return;
+        }
+
+        const auto directory = std::filesystem::temp_directory_path() / "blitzdj-real-announce";
+        std::filesystem::remove_all(directory);
+        std::filesystem::create_directories(directory / "music");
+
+        writeWavSegments(directory / "music" / "Banda Azul - Noite Clara.wav", {{9000, 220.0, 0.25}});
+        writeWavSegments(directory / "music" / "Banda Verde - Dia Quente.wav", {{9000, 261.6, 0.25}});
+
+        BlitzDJConfig config;
+        config.clientId = "client";
+        config.dataPath = (directory / "data").string();
+        config.announcementLanguage = "pt";
+        config.local.noDevice = true;
+        config.local.crossfadeMs = 2000;
+        config.local.channels = 1;
+
+        BlitzDJ dj(config);
+        dj.voice().setArchiveUrl(std::string("file://") + archive);
+        dj.setSource(PlaybackSource::Local);
+        dj.local().initialize();
+        dj.local().scanFolder((directory / "music").string());
+        dj.setAnnouncements(true);
+        dj.announcer().waitIdle();
+        check(dj.getVoiceState() == VoiceState::Ready, "voice ready for announcements");
+
+        check(dj.play(), "local music starts with announcements");
+        dj.announcer().waitIdle();
+
+        std::vector<float> mix = dj.local().renderOffline(500);
+        check(dj.local().isVoicePlaying(), "first track is announced");
+        check(dj.local().getMusicLevel() < 0.5f, "music ducks under the announcement");
+
+        const auto upNext = dj.local().getUpNext();
+        check(upNext && dj.announcer().isPrepared(upNext->id), "next announcement prepared ahead");
+
+        const auto rest = dj.local().renderOffline(8500);
+        mix.insert(mix.end(), rest.begin(), rest.end());
+
+        check(dj.local().getPlayback() && upNext && dj.local().getPlayback()->track.id == upNext->id, "next track playing");
+        check(dj.local().isVoicePlaying() || dj.local().getMusicLevel() < 0.99f, "next track announced during the crossfade");
+
+        const auto tail = dj.local().renderOffline(4000);
+        mix.insert(mix.end(), tail.begin(), tail.end());
+
+        if (const char* output = std::getenv("BLITZDJ_TEST_MIX_OUTPUT"); output && *output)
+        {
+            VoiceClip clip;
+            clip.sampleRate = 48000;
+            clip.samples = mix;
+            writeVoiceWav(output, clip);
+        }
+
+        std::filesystem::remove_all(directory);
+    }
+
     void testCallbackServer()
     {
         check(OAuthCallbackServer::supports("http://127.0.0.1:8888/callback"), "loopback supported");
@@ -1020,6 +1482,12 @@ int main()
     testConcurrentRequests();
     testLocalLibrary();
     testLocalPlayback();
+    testAudioEngine();
+    testArchive();
+    testVoiceInstall();
+    testRealVoice();
+    testAnnouncerPhrases();
+    testRealAnnouncements();
     testCallbackServer();
     testBridge();
 

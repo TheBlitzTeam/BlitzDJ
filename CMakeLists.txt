@@ -57,6 +57,9 @@ option(BLITZDJ_BUILD_CLI "Build the terminal application" ${BLITZDJ_DEFAULT_CLI}
 option(BLITZDJ_BUILD_GUI "Build the desktop application" ${BLITZDJ_DEFAULT_CLI})
 option(BLITZDJ_USE_SYSTEM_JSON "Use system nlohmann_json" OFF)
 option(BLITZDJ_INSTALL_ASSETS "Install application assets" ON)
+option(BLITZDJ_BUNDLE_VOICE "Bundle the sherpa-onnx voice runtime with desktop builds" ON)
+
+set(BLITZDJ_SHERPA_VERSION "1.13.8" CACHE STRING "sherpa-onnx version used for the DJ voice")
 
 set(BLITZDJ_SPOTIFY_CLIENT_ID "7941be601f504eb39407677cd5738cb5" CACHE STRING "Default Spotify Client ID")
 
@@ -110,6 +113,69 @@ FetchContent_MakeAvailable(miniaudio)
 
 set(BLITZDJ_MINIAUDIO_DIR "${miniaudio_SOURCE_DIR}")
 
+set(BLITZDJ_VOICE_RUNTIME_FILES "")
+
+if(BLITZDJ_BUNDLE_VOICE AND NOT ANDROID AND NOT BLITZDJ_PLATFORM STREQUAL "iOS")
+    set(BLITZDJ_SHERPA_PACKAGE "")
+    set(BLITZDJ_SHERPA_LIBRARIES "")
+
+    if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+        set(BLITZDJ_SHERPA_PACKAGE "win-x64-shared-MD-Release")
+        set(BLITZDJ_SHERPA_LIBRARIES sherpa-onnx-c-api.dll onnxruntime.dll onnxruntime_providers_shared.dll)
+    elseif(APPLE)
+        set(BLITZDJ_SHERPA_PACKAGE "osx-universal2-shared")
+        set(BLITZDJ_SHERPA_LIBRARIES libsherpa-onnx-c-api.dylib libonnxruntime.dylib)
+    elseif(UNIX AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+        set(BLITZDJ_SHERPA_PACKAGE "linux-x64-shared")
+        set(BLITZDJ_SHERPA_LIBRARIES libsherpa-onnx-c-api.so libonnxruntime.so)
+    endif()
+
+    if(BLITZDJ_SHERPA_PACKAGE)
+        FetchContent_Declare(
+            sherpa_onnx_runtime
+            URL "https://github.com/k2-fsa/sherpa-onnx/releases/download/v${BLITZDJ_SHERPA_VERSION}/sherpa-onnx-v${BLITZDJ_SHERPA_VERSION}-${BLITZDJ_SHERPA_PACKAGE}.tar.bz2"
+            DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+            SOURCE_SUBDIR "blitzdj-no-cmake"
+        )
+        FetchContent_MakeAvailable(sherpa_onnx_runtime)
+
+        foreach(library IN LISTS BLITZDJ_SHERPA_LIBRARIES)
+            list(APPEND BLITZDJ_VOICE_RUNTIME_FILES "${sherpa_onnx_runtime_SOURCE_DIR}/lib/${library}")
+        endforeach()
+    else()
+        message(STATUS "BlitzDJ voice runtime is not available for this platform")
+    endif()
+endif()
+
+function(blitzdj_copy_voice_runtime target)
+    if(BLITZDJ_VOICE_RUNTIME_FILES)
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${BLITZDJ_VOICE_RUNTIME_FILES} "$<TARGET_FILE_DIR:${target}>"
+            VERBATIM
+        )
+    endif()
+endfunction()
+
+FetchContent_Declare(
+    bzip2
+    GIT_REPOSITORY "https://github.com/libarchive/bzip2.git"
+    GIT_TAG "bzip2-1.0.8"
+    GIT_SHALLOW TRUE
+    SOURCE_SUBDIR "blitzdj-no-cmake"
+)
+FetchContent_MakeAvailable(bzip2)
+
+set(BLITZDJ_BZIP2_DIR "${bzip2_SOURCE_DIR}")
+set(BLITZDJ_BZIP2_SOURCES
+    "${BLITZDJ_BZIP2_DIR}/blocksort.c"
+    "${BLITZDJ_BZIP2_DIR}/huffman.c"
+    "${BLITZDJ_BZIP2_DIR}/crctable.c"
+    "${BLITZDJ_BZIP2_DIR}/randtable.c"
+    "${BLITZDJ_BZIP2_DIR}/compress.c"
+    "${BLITZDJ_BZIP2_DIR}/decompress.c"
+    "${BLITZDJ_BZIP2_DIR}/bzlib.c"
+)
+
 set(BLITZDJ_PUBLIC_HEADERS
     "${BLITZDJ_INCLUDE_DIR}/BlitzDJ.hpp"
     "${BLITZDJ_INCLUDE_DIR}/BlitzAI.hpp"
@@ -118,6 +184,10 @@ set(BLITZDJ_PUBLIC_HEADERS
     "${BLITZDJ_INCLUDE_DIR}/BlitzDJBridge.h"
     "${BLITZDJ_INCLUDE_DIR}/LocalDJ.hpp"
     "${BLITZDJ_INCLUDE_DIR}/LocalLibrary.hpp"
+    "${BLITZDJ_INCLUDE_DIR}/TrackAnalysis.hpp"
+    "${BLITZDJ_INCLUDE_DIR}/VoiceClip.hpp"
+    "${BLITZDJ_INCLUDE_DIR}/VoiceEngine.hpp"
+    "${BLITZDJ_INCLUDE_DIR}/Announcer.hpp"
 )
 
 set(BLITZDJ_CORE_SOURCES
@@ -129,6 +199,17 @@ set(BLITZDJ_CORE_SOURCES
     "${BLITZDJ_SOURCE_DIR}/Crypto.hpp"
     "${BLITZDJ_SOURCE_DIR}/LocalDJ.cpp"
     "${BLITZDJ_SOURCE_DIR}/LocalLibrary.cpp"
+    "${BLITZDJ_SOURCE_DIR}/audio/TrackAnalysis.cpp"
+    "${BLITZDJ_SOURCE_DIR}/voice/Archive.cpp"
+    "${BLITZDJ_SOURCE_DIR}/voice/SherpaRuntime.cpp"
+    "${BLITZDJ_SOURCE_DIR}/voice/VoiceEngine.cpp"
+    "${BLITZDJ_SOURCE_DIR}/voice/Announcer.cpp"
+    ${BLITZDJ_BZIP2_SOURCES}
+)
+
+set_source_files_properties(${BLITZDJ_BZIP2_SOURCES} PROPERTIES
+    INCLUDE_DIRECTORIES "${BLITZDJ_BZIP2_DIR}"
+    COMPILE_DEFINITIONS "BZ_NO_STDIO"
 )
 
 if(APPLE)
@@ -218,8 +299,14 @@ target_include_directories(BlitzDJCore
     PRIVATE
         "${BLITZDJ_SOURCE_DIR}"
         "${BLITZDJ_SOURCE_DIR}/platform/android"
+        "${BLITZDJ_SOURCE_DIR}/voice"
         "${BLITZDJ_MINIAUDIO_DIR}"
+        "${BLITZDJ_BZIP2_DIR}"
 )
+
+if(BLITZDJ_PLATFORM STREQUAL "iOS")
+    target_compile_definitions(BlitzDJCore PRIVATE BLITZDJ_VOICE_STATIC)
+endif()
 
 if(APPLE)
     target_compile_definitions(BlitzDJCore PRIVATE MA_NO_RUNTIME_LINKING)
@@ -426,6 +513,7 @@ if(BLITZDJ_BUILD_GUI)
     endif()
 
     install(TARGETS BlitzDJApp RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    blitzdj_copy_voice_runtime(BlitzDJApp)
 endif()
 
 if(BLITZDJ_ENABLE_LTO)
@@ -463,12 +551,17 @@ install(TARGETS BlitzDJCore
 
 if(TARGET BlitzDJ)
     install(TARGETS BlitzDJ RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    blitzdj_copy_voice_runtime(BlitzDJ)
 endif()
 
 install(FILES ${BLITZDJ_PUBLIC_HEADERS} "${BLITZDJ_INCLUDE_DIR}/module.modulemap" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/blitzdj")
 
 if(BLITZDJ_INSTALL_ASSETS AND EXISTS "${BLITZDJ_ASSETS_DIR}")
     install(DIRECTORY "${BLITZDJ_ASSETS_DIR}/" DESTINATION "${CMAKE_INSTALL_DATADIR}/BlitzDJ/assets")
+endif()
+
+if(BLITZDJ_VOICE_RUNTIME_FILES AND (BLITZDJ_BUILD_GUI OR BLITZDJ_BUILD_CLI))
+    install(FILES ${BLITZDJ_VOICE_RUNTIME_FILES} DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()
 
 if(BLITZDJ_BUILD_TESTS)

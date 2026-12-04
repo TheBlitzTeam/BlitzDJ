@@ -3,6 +3,11 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val sherpaVersion = "1.13.8"
+val sherpaAbis = listOf("arm64-v8a", "armeabi-v7a")
+val sherpaArchive = layout.buildDirectory.file("sherpa/sherpa-onnx-v$sherpaVersion-android.tar.bz2")
+val sherpaJniLibs = layout.buildDirectory.dir("sherpa/jniLibs")
+
 val spotifyClientId: String = providers.environmentVariable("SPOTIFY_CLIENT_ID").orNull
     ?.takeIf { it.isNotBlank() }
     ?: providers.gradleProperty("spotifyClientId").getOrElse("")
@@ -77,6 +82,54 @@ android {
             useLegacyPackaging = false
         }
     }
+
+    sourceSets {
+        getByName("main") {
+            jniLibs.srcDir(sherpaJniLibs)
+        }
+    }
+}
+
+val downloadSherpa by tasks.registering {
+    val archive = sherpaArchive.get().asFile
+    outputs.file(archive)
+
+    doLast {
+        if (!archive.exists() || archive.length() == 0L) {
+            archive.parentFile.mkdirs()
+            val partial = File(archive.parentFile, archive.name + ".part")
+            val url = uri("https://github.com/k2-fsa/sherpa-onnx/releases/download/v$sherpaVersion/sherpa-onnx-v$sherpaVersion-android.tar.bz2").toURL()
+
+            url.openStream().use { input ->
+                partial.outputStream().use { output -> input.copyTo(output) }
+            }
+
+            partial.renameTo(archive)
+        }
+    }
+}
+
+val extractSherpa by tasks.registering(Copy::class) {
+    dependsOn(downloadSherpa)
+
+    from(tarTree(resources.bzip2(sherpaArchive.get().asFile))) {
+        sherpaAbis.forEach { abi ->
+            include("**/jniLibs/$abi/libsherpa-onnx-c-api.so")
+            include("**/jniLibs/$abi/libonnxruntime.so")
+        }
+
+        eachFile {
+            path = path.substringAfter("jniLibs/")
+        }
+
+        includeEmptyDirs = false
+    }
+
+    into(sherpaJniLibs)
+}
+
+tasks.named("preBuild") {
+    dependsOn(extractSherpa)
 }
 
 dependencies {

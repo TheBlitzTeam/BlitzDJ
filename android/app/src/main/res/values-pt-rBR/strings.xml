@@ -120,4 +120,17 @@
         <item quantity="one">%1$d música no celular</item>
         <item quantity="other">%1$d músicas no celular</item>
     </plurals>
+    <string name="announcements">Apresentações do DJ</string>
+    <string name="announcements_description">Uma voz masculina apresenta as músicas, como um DJ de rádio.</string>
+    <string name="voice_unavailable">A voz do DJ não está incluída nesta versão.</string>
+    <string name="voice_not_installed">A voz (cerca de 65 MB) é baixada quando você ativar.</string>
+    <string name="voice_downloading">Baixando a voz…</string>
+    <string name="voice_loading">Carregando a voz…</string>
+    <string name="voice_ready">Voz masculina pronta</string>
+    <string name="every_track">Toda música</string>
+    <string name="every_two">A cada 2</string>
+    <string name="every_three">A cada 3</string>
+    <string name="preview_voice">Ouvir a voz</string>
+    <string name="balanced_volume">Volume equilibrado</string>
+    <string name="balanced_volume_description">Iguala músicas altas e baixas e pula o silêncio entre as faixas.</string>
 </resources>

@@ -444,6 +444,65 @@ extern "C"
         return guarded(handle, [](BlitzDJ& dj) { return dj.local().getCrossfade(); }, 0);
     }
 
+    void blitzdj_set_announcements(blitzdj_handle* handle, int enabled)
+    {
+        guarded(handle, [=](BlitzDJ& dj) { dj.setAnnouncements(enabled != 0); return 0; }, 0);
+    }
+
+    int blitzdj_announcements_enabled(blitzdj_handle* handle)
+    {
+        return guarded(handle, [](BlitzDJ& dj) { return dj.announcementsEnabled() ? 1 : 0; }, 0);
+    }
+
+    void blitzdj_set_announcement_frequency(blitzdj_handle* handle, int every_tracks)
+    {
+        guarded(handle, [=](BlitzDJ& dj) { dj.setAnnouncementFrequency(every_tracks); return 0; }, 0);
+    }
+
+    int blitzdj_announcement_frequency(blitzdj_handle* handle)
+    {
+        return guarded(handle, [](BlitzDJ& dj) { return dj.getAnnouncementFrequency(); }, 1);
+    }
+
+    void blitzdj_set_announcement_language(blitzdj_handle* handle, const char* language)
+    {
+        const auto value = safe(language);
+        guarded(handle, [&](BlitzDJ& dj) { dj.setAnnouncementLanguage(value); return 0; }, 0);
+    }
+
+    char* blitzdj_voice_status_json(blitzdj_handle* handle)
+    {
+        return guarded(handle, [](BlitzDJ& dj)
+        {
+            const Json status = {
+                {"state", blitzdj::voiceStateName(dj.getVoiceState())},
+                {"error", dj.getVoiceError()},
+                {"available", blitzdj::VoiceEngine::runtimeAvailable()},
+                {"enabled", dj.announcementsEnabled()},
+                {"frequency", dj.getAnnouncementFrequency()},
+                {"language", dj.getAnnouncementLanguage()},
+                {"normalize", dj.local().isNormalizeEnabled()}
+            };
+
+            return duplicate(status.dump());
+        }, nullptr);
+    }
+
+    int blitzdj_preview_voice(blitzdj_handle* handle)
+    {
+        return guarded(handle, [](BlitzDJ& dj) { return dj.previewVoice() ? 1 : 0; }, 0);
+    }
+
+    void blitzdj_set_normalize(blitzdj_handle* handle, int enabled)
+    {
+        guarded(handle, [=](BlitzDJ& dj) { dj.local().setNormalize(enabled != 0); return 0; }, 0);
+    }
+
+    int blitzdj_normalize_enabled(blitzdj_handle* handle)
+    {
+        return guarded(handle, [](BlitzDJ& dj) { return dj.local().isNormalizeEnabled() ? 1 : 0; }, 0);
+    }
+
     char* blitzdj_last_error(blitzdj_handle* handle)
     {
         return guarded(handle, [](BlitzDJ& dj) { return duplicate(dj.getLastError()); }, nullptr);

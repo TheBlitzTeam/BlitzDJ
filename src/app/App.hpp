@@ -73,6 +73,9 @@ namespace blitzdj::app
 
         bool authenticated_ = false;
         bool localMode_ = false;
+        bool announcements_ = false;
+        bool normalize_ = true;
+        int announcementFrequency_ = 1;
         bool scanningLocal_ = false;
         bool localScanned_ = false;
         std::size_t localCount_ = 0;
@@ -158,6 +161,7 @@ namespace blitzdj::app
         void setSource(bool local);
         void scanLocal();
         void drawSourceCard(float width);
+        void drawVoiceCard(float width);
 
         void refreshPlayback();
         void loadQueue();
