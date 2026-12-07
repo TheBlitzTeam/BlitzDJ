@@ -737,7 +737,7 @@ namespace blitzdj
             {
                 if (deck.lengthMs > 0 && cursorMs(deck) < deck.lengthMs / 2)
                 {
-                    ai.recordSkip(deck.track);
+                    ai.recordSkip(deck.track, static_cast<double>(cursorMs(deck)) / deck.lengthMs);
                 }
                 else
                 {

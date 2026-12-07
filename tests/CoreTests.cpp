@@ -513,6 +513,60 @@ namespace
         check(restored.getArtistAffinity("loved artist") == 0.0, "invalid profile clears affinity");
     }
 
+    void testAdvancedLearning()
+    {
+        auto make = [](const std::string& id, const std::string& artist)
+        {
+            SpotifyTrack track;
+            track.id = id;
+            track.uri = "spotify:track:" + id;
+            track.name = "Song " + id;
+            track.artist = artist;
+            track.artists = {artist};
+            return track;
+        };
+
+        BlitzAIConfig config;
+        config.hourOverride = 8;
+        config.explorationWeight = 0.0;
+
+        BlitzAI ai(config);
+
+        ai.recordPlayed(make("a1", "Alpha"));
+        const auto next = ai.selectTracks({make("a2", "Alpha"), make("b1", "Bravo")}, 1);
+        check(next.size() == 1 && next.front().id == "b1", "same artist not picked back to back");
+
+        ai.clearHistory();
+        ai.recordCompleted(make("a1", "Alpha"));
+        ai.recordCompleted(make("c1", "Charlie"));
+        check(ai.getFollowUpArtists("ALPHA") == std::vector<std::string>{"charlie"}, "transition learned");
+        check(ai.getFollowUpArtists("charlie").empty(), "transition has direction");
+
+        const double morning = ai.scoreTrack(make("c2", "Charlie"));
+        config.hourOverride = 23;
+        ai.setConfig(config);
+        check(morning > ai.scoreTrack(make("c2", "Charlie")), "time of day preference");
+
+        ai.recordSkip(make("d1", "Delta"), 0.0);
+        check(ai.scoreTrack(make("d1", "Delta")) < ai.scoreTrack(make("d2", "Delta")), "skipped song ranks below same artist");
+
+        BlitzAI early(config);
+        BlitzAI late(config);
+        early.recordSkip(make("e1", "Echo"), 0.0);
+        late.recordSkip(make("e1", "Echo"), 0.45);
+        check(early.getArtistAffinity("Echo") < late.getArtistAffinity("Echo"), "earlier skip weighs more");
+
+        BlitzAI restored(config);
+        restored.importProfile(ai.exportProfile());
+        check(restored.exportProfile() == ai.exportProfile(), "full profile round trip");
+
+        restored.importProfile(Json{{"version", 1}, {"affinity", {{"alpha", 1.0}}}});
+        check(restored.getArtistAffinity("alpha") == 1.0, "version 1 profile still loads");
+
+        restored.importProfile(Json{{"songs", 3}, {"periods", "x"}, {"transitions", {{"a", 1}}}, {"observations", {{"a", -1}}}});
+        check(restored.getFollowUpArtists("a").empty(), "malformed profile ignored");
+    }
+
     void testDJPrefetchAndLearning()
     {
         const auto directory = std::filesystem::temp_directory_path() / "blitzdj-dj-test";
@@ -1478,6 +1532,7 @@ int main()
     testSongDedupe();
     testDJCandidates();
     testLearning();
+    testAdvancedLearning();
     testDJPrefetchAndLearning();
     testConcurrentRequests();
     testLocalLibrary();

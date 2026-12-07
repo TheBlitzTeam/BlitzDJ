@@ -2,6 +2,7 @@
 
 #include "BlitzSpotify.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -28,6 +29,12 @@ namespace blitzdj
         double affinityDecay = 0.995;
         double diversityWeight = 2.0;
         double explorationWeight = 1.0;
+        double songWeight = 0.8;
+        double contextWeight = 0.5;
+        double transitionWeight = 0.5;
+        double artistCooldownWeight = 2.0;
+        std::size_t artistCooldownTracks = 6;
+        int hourOverride = -1;
 
         bool avoidExplicit = false;
         bool avoidRepeats = true;
@@ -68,10 +75,12 @@ namespace blitzdj
         void removeFavoriteTrack(const std::string& trackId);
 
         void recordPlayed(const SpotifyTrack& track);
-        void recordSkip(const SpotifyTrack& track);
+        void recordSkip(const SpotifyTrack& track, double listenedFraction = 0.25);
         void recordCompleted(const SpotifyTrack& track);
 
         double getArtistAffinity(const std::string& artist) const;
+
+        std::vector<std::string> getFollowUpArtists(const std::string& artist) const;
 
         Json exportProfile() const;
         void importProfile(const Json& profile);
@@ -107,12 +116,27 @@ namespace blitzdj
         static std::string songKey(const SpotifyTrack& track);
 
     private:
+        using Weights = std::unordered_map<std::string, double>;
+
+        struct ScoringContext
+        {
+            Weights cooldown;
+            std::vector<std::string> fromArtists;
+            std::size_t period = 0;
+        };
+
         BlitzAIConfig config_;
 
         std::unordered_set<std::string> favoriteArtists_;
         std::unordered_set<std::string> favoriteTracks_;
         std::unordered_set<std::string> seedArtists_;
-        std::unordered_map<std::string, double> affinity_;
+        Weights affinity_;
+        Weights songAffinity_;
+        std::array<Weights, 4> periodAffinity_;
+        std::unordered_map<std::string, Weights> transitions_;
+        std::unordered_map<std::string, std::size_t> observations_;
+        std::string anchorArtist_;
+        std::size_t skipStreak_ = 0;
 
         std::deque<SpotifyTrack> history_;
         std::unordered_map<std::string, std::size_t> recentTrackCounts_;
@@ -140,8 +164,13 @@ namespace blitzdj
 
         double calculateScoreUnlocked(
             const SpotifyTrack& track,
-            const std::unordered_set<std::string>& selectedArtists
+            const std::unordered_set<std::string>& selectedArtists,
+            const ScoringContext& context
         ) const;
+
+        std::size_t currentPeriodUnlocked() const;
+
+        ScoringContext scoringContextUnlocked() const;
 
         std::vector<SpotifyTrack> rankTracksUnlocked(
             const std::vector<SpotifyTrack>& candidates
@@ -151,6 +180,6 @@ namespace blitzdj
 
         void trimHistoryUnlocked();
 
-        void adjustAffinityUnlocked(const SpotifyTrack& track, double delta);
+        void learnUnlocked(const SpotifyTrack& track, double delta);
     };
 }

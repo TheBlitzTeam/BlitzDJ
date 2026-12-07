@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <ctime>
 #include <iterator>
 #include <limits>
 #include <utility>
@@ -12,6 +13,79 @@ namespace blitzdj
     namespace
     {
         using Lock = std::lock_guard<std::mutex>;
+        using Weights = std::unordered_map<std::string, double>;
+
+        constexpr double MIN_WEIGHT = -4.0;
+        constexpr double MAX_WEIGHT = 3.0;
+        constexpr std::size_t PROFILE_LIMIT = 3000;
+        constexpr std::size_t QUEUED_COOLDOWN_LIMIT = 3;
+
+        void decayWeights(Weights& weights, double decay)
+        {
+            for (auto it = weights.begin(); it != weights.end();)
+            {
+                it->second *= decay;
+                it = std::abs(it->second) < 0.05 ? weights.erase(it) : std::next(it);
+            }
+        }
+
+        void addWeight(Weights& weights, const std::string& key, double delta)
+        {
+            auto& value = weights[key];
+            value = std::clamp(value + delta, MIN_WEIGHT, MAX_WEIGHT);
+        }
+
+        double weightOf(const Weights& weights, const std::string& key)
+        {
+            const auto found = weights.find(key);
+            return found == weights.end() ? 0.0 : found->second;
+        }
+
+        template <typename Map>
+        void pruneSmallest(Map& map)
+        {
+            while (map.size() > PROFILE_LIMIT)
+            {
+                map.erase(std::min_element(map.begin(), map.end(),
+                    [](const auto& a, const auto& b)
+                    {
+                        return std::abs(static_cast<double>(a.second)) < std::abs(static_cast<double>(b.second));
+                    }));
+            }
+        }
+
+        Json weightsToJson(const Weights& weights)
+        {
+            Json result = Json::object();
+
+            for (const auto& [key, value] : weights)
+            {
+                result[key] = value;
+            }
+
+            return result;
+        }
+
+        Weights weightsFromJson(const Json& object)
+        {
+            Weights result;
+
+            if (!object.is_object())
+            {
+                return result;
+            }
+
+            for (const auto& [key, value] : object.items())
+            {
+                if (!key.empty() && value.is_number())
+                {
+                    result[key] = std::clamp(value.get<double>(), MIN_WEIGHT, MAX_WEIGHT);
+                }
+            }
+
+            pruneSmallest(result);
+            return result;
+        }
     }
 
     BlitzAI::BlitzAI(BlitzAIConfig config)
@@ -334,84 +408,253 @@ namespace blitzdj
         trimHistoryUnlocked();
     }
 
-    void BlitzAI::adjustAffinityUnlocked(const SpotifyTrack& track, double delta)
+    std::size_t BlitzAI::currentPeriodUnlocked() const
     {
-        const double decay = std::clamp(config_.affinityDecay, 0.0, 1.0);
+        int hour = config_.hourOverride;
 
-        for (auto it = affinity_.begin(); it != affinity_.end();)
+        if (hour < 0)
         {
-            it->second *= decay;
-            it = std::abs(it->second) < 0.05 ? affinity_.erase(it) : std::next(it);
+            const std::time_t now = std::time(nullptr);
+            std::tm local{};
+#ifdef _WIN32
+            localtime_s(&local, &now);
+#else
+            localtime_r(&now, &local);
+#endif
+            hour = local.tm_hour;
         }
 
-        for (const auto& artist : trackArtists(track))
+        if (hour >= 5 && hour < 12)
         {
-            auto& value = affinity_[artist];
-            value = std::clamp(value + delta, -4.0, 3.0);
+            return 0;
+        }
+
+        if (hour >= 12 && hour < 18)
+        {
+            return 1;
+        }
+
+        return hour >= 18 && hour < 23 ? 2 : 3;
+    }
+
+    void BlitzAI::learnUnlocked(const SpotifyTrack& track, double delta)
+    {
+        const double decay = std::clamp(config_.affinityDecay, 0.0, 1.0);
+        auto& period = periodAffinity_[currentPeriodUnlocked()];
+
+        decayWeights(affinity_, decay);
+        decayWeights(songAffinity_, decay);
+        decayWeights(period, decay);
+
+        for (auto it = transitions_.begin(); it != transitions_.end();)
+        {
+            decayWeights(it->second, decay);
+            it = it->second.empty() ? transitions_.erase(it) : std::next(it);
+        }
+
+        const auto artists = trackArtists(track);
+
+        for (const auto& artist : artists)
+        {
+            addWeight(affinity_, artist, delta);
+            addWeight(period, artist, delta);
+            ++observations_[artist];
+        }
+
+        const auto key = songKey(track);
+
+        if (!key.empty())
+        {
+            addWeight(songAffinity_, key, delta);
+        }
+
+        if (!artists.empty())
+        {
+            const auto& artist = artists.front();
+
+            if (!anchorArtist_.empty() && anchorArtist_ != artist)
+            {
+                addWeight(transitions_[anchorArtist_], artist, delta);
+            }
+
+            if (delta > 0.0)
+            {
+                anchorArtist_ = artist;
+            }
+        }
+
+        skipStreak_ = delta > 0.0 ? 0 : skipStreak_ + 1;
+
+        pruneSmallest(affinity_);
+        pruneSmallest(songAffinity_);
+        pruneSmallest(period);
+        pruneSmallest(observations_);
+
+        while (transitions_.size() > PROFILE_LIMIT)
+        {
+            transitions_.erase(transitions_.begin());
         }
     }
 
-    void BlitzAI::recordSkip(const SpotifyTrack& track)
+    void BlitzAI::recordSkip(const SpotifyTrack& track, double listenedFraction)
     {
+        const double strength = std::clamp(1.25 - listenedFraction, 0.75, 1.25);
+
         Lock lock(mutex_);
-        adjustAffinityUnlocked(track, -std::abs(config_.skipPenalty));
+        learnUnlocked(track, -std::abs(config_.skipPenalty) * strength);
     }
 
     void BlitzAI::recordCompleted(const SpotifyTrack& track)
     {
         Lock lock(mutex_);
-        adjustAffinityUnlocked(track, std::abs(config_.completionReward));
+        learnUnlocked(track, std::abs(config_.completionReward));
     }
 
     double BlitzAI::getArtistAffinity(const std::string& artist) const
     {
         Lock lock(mutex_);
-        const auto found = affinity_.find(normalize(artist));
-        return found == affinity_.end() ? 0.0 : found->second;
+        return weightOf(affinity_, normalize(artist));
+    }
+
+    std::vector<std::string> BlitzAI::getFollowUpArtists(const std::string& artist) const
+    {
+        std::vector<std::pair<double, std::string>> links;
+
+        {
+            Lock lock(mutex_);
+            const auto found = transitions_.find(normalize(artist));
+
+            if (found != transitions_.end())
+            {
+                for (const auto& [name, value] : found->second)
+                {
+                    if (value > 0.0)
+                    {
+                        links.emplace_back(value, name);
+                    }
+                }
+            }
+        }
+
+        std::sort(links.rbegin(), links.rend());
+
+        std::vector<std::string> result;
+
+        for (std::size_t i = 0; i < links.size() && i < 5; ++i)
+        {
+            result.push_back(std::move(links[i].second));
+        }
+
+        return result;
     }
 
     Json BlitzAI::exportProfile() const
     {
         Lock lock(mutex_);
 
-        Json affinity = Json::object();
+        Json periods = Json::array();
 
-        for (const auto& [artist, value] : affinity_)
+        for (const auto& period : periodAffinity_)
         {
-            affinity[artist] = value;
+            periods.push_back(weightsToJson(period));
         }
 
-        return Json{{"version", 1}, {"affinity", affinity}};
+        Json transitions = Json::object();
+
+        for (const auto& [artist, links] : transitions_)
+        {
+            transitions[artist] = weightsToJson(links);
+        }
+
+        Json observations = Json::object();
+
+        for (const auto& [artist, count] : observations_)
+        {
+            observations[artist] = count;
+        }
+
+        return Json{
+            {"version", 2},
+            {"affinity", weightsToJson(affinity_)},
+            {"songs", weightsToJson(songAffinity_)},
+            {"periods", periods},
+            {"transitions", transitions},
+            {"observations", observations}
+        };
     }
 
     void BlitzAI::importProfile(const Json& profile)
     {
         Lock lock(mutex_);
         affinity_.clear();
+        songAffinity_.clear();
+        periodAffinity_ = {};
+        transitions_.clear();
+        observations_.clear();
+        anchorArtist_.clear();
+        skipStreak_ = 0;
 
         if (!profile.is_object())
         {
             return;
         }
 
-        const auto found = profile.find("affinity");
-
-        if (found == profile.end() || !found->is_object())
+        const auto section = [&profile](const char* name)
         {
-            return;
+            const auto found = profile.find(name);
+            return found == profile.end() ? Json() : Json(*found);
+        };
+
+        for (const auto& [artist, value] : weightsFromJson(section("affinity")))
+        {
+            const auto name = normalize(artist);
+
+            if (!name.empty())
+            {
+                affinity_[name] = value;
+            }
         }
 
-        for (const auto& [artist, value] : found->items())
-        {
-            if (value.is_number())
-            {
-                const auto name = normalize(artist);
+        songAffinity_ = weightsFromJson(section("songs"));
 
-                if (!name.empty())
+        const auto periods = section("periods");
+
+        if (periods.is_array())
+        {
+            for (std::size_t i = 0; i < periods.size() && i < periodAffinity_.size(); ++i)
+            {
+                periodAffinity_[i] = weightsFromJson(periods[i]);
+            }
+        }
+
+        const auto transitions = section("transitions");
+
+        if (transitions.is_object())
+        {
+            for (const auto& [artist, links] : transitions.items())
+            {
+                auto weights = weightsFromJson(links);
+
+                if (!weights.empty() && transitions_.size() < PROFILE_LIMIT)
                 {
-                    affinity_[name] = std::clamp(value.get<double>(), -4.0, 3.0);
+                    transitions_[artist] = std::move(weights);
                 }
             }
+        }
+
+        const auto observations = section("observations");
+
+        if (observations.is_object())
+        {
+            for (const auto& [artist, count] : observations.items())
+            {
+                if (count.is_number_unsigned())
+                {
+                    observations_[artist] = count.get<std::size_t>();
+                }
+            }
+
+            pruneSmallest(observations_);
         }
     }
 
@@ -444,6 +687,8 @@ namespace blitzdj
         recentSongCounts_.clear();
         queuedOrder_.clear();
         queuedTracks_.clear();
+        anchorArtist_.clear();
+        skipStreak_ = 0;
     }
 
     bool BlitzAI::hasPlayed(const std::string& trackId) const
@@ -489,9 +734,57 @@ namespace blitzdj
         return true;
     }
 
+    BlitzAI::ScoringContext BlitzAI::scoringContextUnlocked() const
+    {
+        ScoringContext context;
+        context.period = currentPeriodUnlocked();
+
+        if (!history_.empty())
+        {
+            context.fromArtists = trackArtists(history_.back());
+        }
+
+        const std::size_t window = config_.artistCooldownTracks;
+        std::size_t distance = 0;
+
+        const auto cool = [this, &context, &distance, window](const std::string& artist)
+        {
+            const double penalty = config_.artistCooldownWeight *
+                static_cast<double>(window - distance) / static_cast<double>(window);
+            auto& value = context.cooldown[artist];
+            value = std::max(value, penalty);
+        };
+
+        for (auto it = queuedOrder_.rbegin(); it != queuedOrder_.rend() && distance < std::min(window, QUEUED_COOLDOWN_LIMIT); ++it, ++distance)
+        {
+            const auto found = queuedTracks_.find(*it);
+
+            if (found != queuedTracks_.end())
+            {
+                const auto separator = found->second.rfind('|');
+
+                if (separator != std::string::npos && separator + 1 < found->second.size())
+                {
+                    cool(found->second.substr(separator + 1));
+                }
+            }
+        }
+
+        for (auto it = history_.rbegin(); it != history_.rend() && distance < window; ++it, ++distance)
+        {
+            for (const auto& artist : trackArtists(*it))
+            {
+                cool(artist);
+            }
+        }
+
+        return context;
+    }
+
     double BlitzAI::calculateScoreUnlocked(
         const SpotifyTrack& track,
-        const std::unordered_set<std::string>& selectedArtists
+        const std::unordered_set<std::string>& selectedArtists,
+        const ScoringContext& context
     ) const
     {
         double score = 1.0;
@@ -545,18 +838,32 @@ namespace blitzdj
         }
 
         double affinity = 0.0;
+        double periodAffinity = 0.0;
+        double transition = 0.0;
+        double cooldown = 0.0;
 
         for (const auto& artist : artists)
         {
-            const auto found = affinity_.find(artist);
+            affinity += weightOf(affinity_, artist);
+            periodAffinity += weightOf(periodAffinity_[context.period], artist);
+            cooldown = std::max(cooldown, weightOf(context.cooldown, artist));
 
-            if (found != affinity_.end())
+            for (const auto& from : context.fromArtists)
             {
-                affinity += found->second;
+                const auto found = transitions_.find(from);
+
+                if (found != transitions_.end())
+                {
+                    transition += weightOf(found->second, artist);
+                }
             }
         }
 
-        score += config_.affinityWeight * std::clamp(affinity, -4.0, 3.0);
+        score += config_.affinityWeight * std::clamp(affinity, MIN_WEIGHT, MAX_WEIGHT);
+        score += config_.contextWeight * std::clamp(periodAffinity, MIN_WEIGHT, MAX_WEIGHT);
+        score += config_.transitionWeight * std::clamp(transition, MIN_WEIGHT, MAX_WEIGHT);
+        score += config_.songWeight * weightOf(songAffinity_, songKey(track));
+        score -= cooldown;
 
         if (isRecentUnlocked(track))
         {
@@ -575,7 +882,7 @@ namespace blitzdj
             return -std::numeric_limits<double>::infinity();
         }
 
-        return calculateScoreUnlocked(track, {});
+        return calculateScoreUnlocked(track, {}, scoringContextUnlocked());
     }
 
     std::vector<SpotifyTrack> BlitzAI::rankTracksUnlocked(
@@ -585,6 +892,7 @@ namespace blitzdj
         std::vector<std::pair<double, SpotifyTrack>> scored;
         std::unordered_set<std::string> seen;
         std::unordered_set<std::string> seenSongs;
+        const auto context = scoringContextUnlocked();
 
         for (const auto& track : candidates)
         {
@@ -605,7 +913,7 @@ namespace blitzdj
                 continue;
             }
 
-            scored.emplace_back(calculateScoreUnlocked(track, {}), track);
+            scored.emplace_back(calculateScoreUnlocked(track, {}, context), track);
         }
 
         std::stable_sort(scored.begin(), scored.end(),
@@ -647,8 +955,32 @@ namespace blitzdj
         count = std::min(count, pool.size());
         selected.reserve(count);
 
-        const double exploration = std::max(0.0, config_.explorationWeight);
-        std::uniform_real_distribution<double> noise(0.0, exploration > 0.0 ? exploration : 1.0);
+        const auto context = scoringContextUnlocked();
+        const double exploration = std::max(0.0, config_.explorationWeight) *
+            (1.0 + 0.5 * static_cast<double>(std::min<std::size_t>(skipStreak_, 3)));
+
+        std::normal_distribution<double> noise(0.0, 1.0);
+        std::unordered_map<std::string, double> artistDraws;
+        std::vector<double> bonuses;
+        bonuses.reserve(pool.size());
+
+        for (const auto& track : pool)
+        {
+            const auto artists = trackArtists(track);
+            const std::string artist = artists.empty() ? std::string() : artists.front();
+            const auto seen = observations_.find(artist);
+            const double known = seen == observations_.end() ? 0.0 : static_cast<double>(seen->second);
+
+            auto draw = artistDraws.find(artist);
+
+            if (draw == artistDraws.end())
+            {
+                draw = artistDraws.emplace(artist, noise(random_)).first;
+            }
+
+            const double artistBonus = draw->second / std::sqrt(1.0 + known);
+            bonuses.push_back(exploration * (0.5 * artistBonus + 0.25 * noise(random_)));
+        }
 
         while (!pool.empty() && selected.size() < count)
         {
@@ -657,12 +989,7 @@ namespace blitzdj
 
             for (std::size_t i = 0; i < pool.size(); ++i)
             {
-                double score = calculateScoreUnlocked(pool[i], selectedArtists);
-
-                if (exploration > 0.0)
-                {
-                    score += noise(random_);
-                }
+                const double score = calculateScoreUnlocked(pool[i], selectedArtists, context) + bonuses[i];
 
                 if (score > bestScore)
                 {
@@ -670,6 +997,8 @@ namespace blitzdj
                     bestIndex = i;
                 }
             }
+
+            bonuses.erase(bonuses.begin() + static_cast<std::ptrdiff_t>(bestIndex));
 
             SpotifyTrack chosen = std::move(pool[bestIndex]);
             pool.erase(pool.begin() + static_cast<std::ptrdiff_t>(bestIndex));

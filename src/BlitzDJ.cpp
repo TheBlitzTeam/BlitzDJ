@@ -473,7 +473,7 @@ namespace blitzdj
         }
         else if (static_cast<double>(played) < duration * 0.5)
         {
-            ai_.recordSkip(previous.track);
+            ai_.recordSkip(previous.track, static_cast<double>(played) / duration);
         }
         else
         {
@@ -781,12 +781,21 @@ namespace blitzdj
         const auto favorites = ai_.getFavoriteArtists();
         const auto seeds = ai_.getSeedArtists();
 
+        std::string playing;
+
+        {
+            Lock lock(stateMutex_);
+            playing = currentArtist_;
+        }
+
+        const auto followUps = ai_.getFollowUpArtists(playing);
+
         Lock lock(stateMutex_);
 
         const std::string base = config_.searchQuery;
         const std::string current = config_.followCurrentArtist ? currentArtist_ : std::string();
 
-        if (current.empty() && favorites.empty() && seeds.empty())
+        if (current.empty() && followUps.empty() && favorites.empty() && seeds.empty())
         {
             return base;
         }
@@ -804,6 +813,11 @@ namespace blitzdj
         if (!currentList.empty())
         {
             sources.emplace_back(0.6, &currentList);
+        }
+
+        if (!followUps.empty())
+        {
+            sources.emplace_back(0.3, &followUps);
         }
 
         if (!favorites.empty())
