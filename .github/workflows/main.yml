@@ -50,7 +50,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -150,6 +150,32 @@ jobs:
         run: |
           cp "$VCPKG_INSTALLATION_ROOT"/installed/x64-windows/bin/*.dll "$GITHUB_WORKSPACE/dist/bin/" || true
 
+      - name: Show macOS crash details
+        if: failure() && steps.selection.outputs.enabled == 'true' && matrix.platform == 'macos'
+        shell: bash
+        run: lldb --batch -o run -k "thread backtrace all" -k quit -- build/tests/BlitzDJTests || true
+
+      - name: Create release archive
+        if: steps.selection.outputs.enabled == 'true'
+        shell: bash
+        run: |
+          mkdir -p release
+
+          if [[ "${{ matrix.platform }}" == "windows" ]]; then
+            (cd dist && 7z a ../release/BlitzDJ-Windows.zip bin share)
+          else
+            tar -czf "release/${{ matrix.artifact }}.tar.gz" -C dist .
+          fi
+
+      - name: Upload release archive
+        if: steps.selection.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Package
         if: steps.selection.outputs.enabled == 'true'
         shell: bash
@@ -213,6 +239,19 @@ jobs:
         with:
           name: BlitzDJ-Android-${{ env.BUILD_TYPE }}
           path: android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Create release archive
+        run: |
+          mkdir -p release
+          cp "$(find android/app/build/outputs/apk -name '*.apk' | head -n 1)" release/BlitzDJ-Android.apk
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: release/
           if-no-files-found: error
           retention-days: 14
 
@@ -280,3 +319,72 @@ jobs:
           path: dist-xcframework
           if-no-files-found: error
           retention-days: 14
+
+      - name: Create release archive
+        run: |
+          mkdir -p release
+          (cd dist-xcframework && zip -qry ../release/BlitzDJ-iOS-XCFramework.zip .)
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-ios
+          path: release/
+          if-no-files-found: error
+          retention-days: 14
+
+  prerelease:
+    name: Publish pre-release
+    needs: [desktop, android, ios]
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          shopt -s nullglob
+          files=(release/*)
+
+          if (( ${#files[@]} == 0 )); then
+            echo "::error::No platform produced a package."
+            exit 1
+          fi
+
+          short="${GITHUB_SHA::7}"
+          tag="build-${GITHUB_RUN_NUMBER}-${short}"
+
+          {
+            echo "Automatic build of commit ${GITHUB_SHA}."
+            echo
+            gh api "repos/${GH_REPO}/commits/${GITHUB_SHA}" --jq .commit.message
+
+            missing=()
+
+            for name in BlitzDJ-Windows.zip BlitzDJ-Linux.tar.gz BlitzDJ-macOS.tar.gz BlitzDJ-Android.apk BlitzDJ-iOS-XCFramework.zip; do
+              [[ -f "release/${name}" ]] || missing+=("${name}")
+            done
+
+            if (( ${#missing[@]} > 0 )); then
+              echo
+              echo "Not included because the build failed: ${missing[*]}"
+            fi
+          } > notes.md
+
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber
+            gh release edit "$tag" --notes-file notes.md
+          else
+            gh release create "$tag" "${files[@]}" --target "$GITHUB_SHA" --prerelease --title "BlitzDJ build ${GITHUB_RUN_NUMBER} (${short})" --notes-file notes.md
+          fi

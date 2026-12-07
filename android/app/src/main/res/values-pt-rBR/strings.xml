@@ -10,7 +10,8 @@
     <string name="nav_player">Player</string>
     <string name="nav_auto_dj">AutoDJ</string>
     <string name="nav_search">Buscar</string>
-    <string name="nav_speakers">Caixas</string>
+    <string name="nav_speakers">Aparelhos</string>
+    <string name="nav_settings">Ajustes</string>
     <string name="now_playing">Tocando agora</string>
     <string name="playing_on">Tocando em %1$s</string>
     <string name="nothing_playing">Nada tocando</string>
@@ -133,4 +134,8 @@
     <string name="preview_voice">Ouvir a voz</string>
     <string name="balanced_volume">Volume equilibrado</string>
     <string name="balanced_volume_description">Iguala músicas altas e baixas e pula o silêncio entre as faixas.</string>
+    <string name="settings_sound">Som</string>
+    <string name="settings_voice">Voz do DJ</string>
+    <string name="settings_party">Festa</string>
+    <string name="settings_account">Conta</string>
 </resources>

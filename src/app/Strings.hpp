@@ -115,6 +115,9 @@ namespace blitzdj::app
         EqualizerReset,
         AvoidExplicit,
         ShortcutsHint,
+        Settings,
+        Account,
+        ShortcutsTitle,
         Count
     };
 

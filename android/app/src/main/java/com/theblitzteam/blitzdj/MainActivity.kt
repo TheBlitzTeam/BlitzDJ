@@ -81,6 +81,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pageAutoDj: View
     private lateinit var pageSearch: View
     private lateinit var pageSpeakers: View
+    private lateinit var pageSettings: View
 
     private lateinit var playingFrom: TextView
     private lateinit var deviceChip: MaterialButton
@@ -365,6 +366,7 @@ class MainActivity : AppCompatActivity() {
         pageAutoDj = findViewById(R.id.pageAutoDj)
         pageSearch = findViewById(R.id.pageSearch)
         pageSpeakers = findViewById(R.id.pageSpeakers)
+        pageSettings = findViewById(R.id.pageSettings)
 
         playingFrom = findViewById(R.id.playingFrom)
         deviceChip = findViewById(R.id.deviceChip)
@@ -524,7 +526,7 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.getColor(this, if (busy || ready) R.color.accent else R.color.text_secondary)
         )
 
-        if (busy && currentPage == R.id.nav_auto_dj) {
+        if (busy && currentPage == R.id.nav_settings) {
             mainHandler.postDelayed({ refreshVoiceStatus() }, 1500)
         }
     }
@@ -908,21 +910,20 @@ class MainActivity : AppCompatActivity() {
         pageAutoDj.visibility = if (id == R.id.nav_auto_dj) View.VISIBLE else View.GONE
         pageSearch.visibility = if (id == R.id.nav_search) View.VISIBLE else View.GONE
         pageSpeakers.visibility = if (id == R.id.nav_speakers) View.VISIBLE else View.GONE
+        pageSettings.visibility = if (id == R.id.nav_settings) View.VISIBLE else View.GONE
 
         updateMiniPlayer()
 
         when (id) {
             R.id.nav_player -> loadQueue()
-            R.id.nav_auto_dj -> {
-                if (suggestionAdapter.isEmpty()) loadSuggestions()
-                refreshVoiceStatus()
-            }
+            R.id.nav_auto_dj -> if (suggestionAdapter.isEmpty()) loadSuggestions()
             R.id.nav_speakers -> {
                 refreshSpeakers()
                 loadConnectDevices()
                 renderNearby()
                 renderNfc()
             }
+            R.id.nav_settings -> refreshVoiceStatus()
         }
     }
 

@@ -2,7 +2,7 @@
 
 An intelligent DJ that uses the Spotify Web API to pick and queue music automatically.
 
-BlitzDJ is a C++17 core with a desktop app (and a terminal app), a native Android app, and an iOS XCFramework with a C API for Swift.
+BlitzDJ is a C++17 core with a desktop app, a native Android app, and an iOS XCFramework with a C API for Swift.
 
 ## Features
 
@@ -38,7 +38,7 @@ BlitzDJ is a C++17 core with a desktop app (and a terminal app), a native Androi
 
 | Platform | Output | HTTP backend |
 | --- | --- | --- |
-| Windows, Linux, macOS | `BlitzDJApp` desktop app and `BlitzDJ` terminal app | libcurl |
+| Windows, Linux, macOS | `BlitzDJApp` desktop app | libcurl |
 | Android | APK (`android/`) | `HttpURLConnection` through JNI |
 | iOS | `BlitzDJ.xcframework` | `NSURLSession` |
 
@@ -58,7 +58,7 @@ BlitzDJ asks for `user-top-read` and `user-read-recently-played` to personalize 
 
 BlitzDJ can play music without Spotify. Pick "This computer" (desktop) or "This phone" (Android) as the music source, or press the local music button on the login screen. Bluetooth is optional: the music plays on whatever output the system is using, including the built-in speaker, headphones or a Bluetooth speaker.
 
-- Desktop: choose a folder in Speakers > Music source. The default is your Music folder.
+- Desktop: choose a folder in Settings > Music source. The default is your Music folder.
 - Android: songs come from the phone's music library, after you allow access to audio files.
 - iOS: call `blitzdj_set_source(handle, "local")` and `blitzdj_local_scan(handle, folder)`, or pass a JSON list to `blitzdj_local_set_library_json`.
 
@@ -82,9 +82,11 @@ ctest --test-dir build
 ./build/BlitzDJApp
 ```
 
-`BlitzDJApp` is the desktop app and `BlitzDJ` is the terminal version. Both share the same login session and settings.
+`BlitzDJApp` is the desktop app. It has five tabs: Player, Search, AutoDJ, Speakers (where the sound goes) and Settings.
 
-Dependencies: CMake 3.21+, a C++17 compiler, libcurl, OpenGL, Git (to fetch miniaudio), and on Linux `gio-2.0` for Bluetooth plus the X11 development packages (`xorg-dev libgl1-mesa-dev`). GLFW, Dear ImGui and stb are downloaded automatically. Use `-DBLITZDJ_BUILD_GUI=OFF` to build only the terminal app and `-DBLITZDJ_ENABLE_BLUETOOTH=OFF` to skip Bluetooth.
+Every push to `main` builds all platforms and publishes them as a GitHub pre-release.
+
+Dependencies: CMake 3.21+, a C++17 compiler, libcurl, OpenGL, Git (to fetch miniaudio), and on Linux `gio-2.0` for Bluetooth plus the X11 development packages (`xorg-dev libgl1-mesa-dev`). GLFW, Dear ImGui and stb are downloaded automatically. Use `-DBLITZDJ_BUILD_GUI=OFF` to build only the core library and `-DBLITZDJ_ENABLE_BLUETOOTH=OFF` to skip Bluetooth.
 
 BlitzDJ ships with the TheBlitzTeam Client ID (`BLITZDJ_SPOTIFY_CLIENT_ID` in CMake, `spotifyClientId` in `android/gradle.properties`). Set `SPOTIFY_CLIENT_ID` to use your own Spotify app.
 

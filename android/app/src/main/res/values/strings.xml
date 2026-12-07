@@ -12,6 +12,7 @@
     <string name="nav_auto_dj">AutoDJ</string>
     <string name="nav_search">Search</string>
     <string name="nav_speakers">Speakers</string>
+    <string name="nav_settings">Settings</string>
     <string name="now_playing">Now playing</string>
     <string name="playing_on">Playing on %1$s</string>
     <string name="nothing_playing">Nothing playing</string>
@@ -137,4 +138,8 @@
     <string name="preview_voice">Hear the voice</string>
     <string name="balanced_volume">Balanced volume</string>
     <string name="balanced_volume_description">Evens out loud and quiet songs and skips silence between tracks.</string>
+    <string name="settings_sound">Sound</string>
+    <string name="settings_voice">DJ voice</string>
+    <string name="settings_party">Party</string>
+    <string name="settings_account">Account</string>
 </resources>

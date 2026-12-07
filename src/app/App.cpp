@@ -1720,6 +1720,9 @@ namespace blitzdj::app
                 loadSpeakers();
                 loadOutputs();
                 break;
+
+            case Page::Settings:
+                break;
         }
     }
 
@@ -2276,9 +2279,6 @@ namespace blitzdj::app
         }
 
         ImGui::Dummy(ImVec2(0, unit * 0.8f));
-        ImGui::PushFont(fonts_.small);
-        wrappedText(tr(Text::ShortcutsHint), TEXT_SECONDARY, width);
-        ImGui::PopFont();
         ImGui::Dummy(ImVec2(0, unit));
     }
 
@@ -2374,9 +2374,6 @@ namespace blitzdj::app
         }
 
         endCard();
-
-        ImGui::Dummy(ImVec2(0, unit * 0.6f));
-        drawVoiceCard(width);
 
         ImGui::Dummy(ImVec2(0, unit * 0.8f));
         ImGui::PushFont(fonts_.title);
@@ -2487,23 +2484,6 @@ namespace blitzdj::app
                 command([](BlitzDJ& dj) { return dj.previewVoice(); }, nullptr, false);
             }
         }
-
-        ImGui::Dummy(ImVec2(0, unit * 0.6f));
-        ImGui::PushFont(fonts_.title);
-        ImGui::TextColored(TEXT_PRIMARY, "%s", tr(Text::BalancedVolume));
-        ImGui::PopFont();
-        ImGui::SameLine(lineEnd - ImGui::GetFrameHeight() * 1.8f);
-
-        if (toggle("normalize_enable", normalize_))
-        {
-            normalize_ = !normalize_;
-            dj_->local().setNormalize(normalize_);
-            saveSettings();
-        }
-
-        ImGui::PushFont(fonts_.small);
-        wrappedText(tr(Text::BalancedVolumeDescription), TEXT_SECONDARY, inner);
-        ImGui::PopFont();
 
         endCard();
     }
@@ -2644,8 +2624,6 @@ namespace blitzdj::app
             {
                 saveSettings();
             }
-
-            drawEqualizer(inner);
         }
 
         endCard();
@@ -2714,9 +2692,6 @@ namespace blitzdj::app
         ImGui::TextColored(TEXT_PRIMARY, "%s", tr(Text::Speakers));
         ImGui::PopFont();
         ImGui::Dummy(ImVec2(0, unit * 0.4f));
-
-        drawSourceCard(width);
-        ImGui::Dummy(ImVec2(0, unit * 0.6f));
 
         auto deviceRow = [&](const char* id, Icon icon, const std::string& name, const std::string& subtitle, bool highlighted, const char* action) -> bool
         {
@@ -2799,28 +2774,6 @@ namespace blitzdj::app
             {
                 openSoundSettings();
             }
-        }
-
-        endCard();
-
-        ImGui::Dummy(ImVec2(0, unit * 0.6f));
-
-        if (beginCard("party", width))
-        {
-            const float lineEnd = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
-            ImGui::PushFont(fonts_.title);
-            ImGui::TextColored(TEXT_PRIMARY, "%s", tr(Text::PartyMode));
-            ImGui::PopFont();
-            ImGui::SameLine(lineEnd - ImGui::GetFrameHeight() * 1.8f);
-
-            if (toggle("party_toggle", partyMode_))
-            {
-                setPartyMode(!partyMode_);
-            }
-
-            ImGui::PushFont(fonts_.small);
-            wrappedText(tr(Text::PartyModeDescription), TEXT_SECONDARY, ImGui::GetContentRegionAvail().x);
-            ImGui::PopFont();
         }
 
         endCard();
@@ -3099,21 +3052,139 @@ namespace blitzdj::app
                 }
             }
 
-            ImGui::Dummy(ImVec2(0, unit * 1.2f));
-
-            if (pillButton(tr(Text::OpenSpotify), false, width, unit * 2.8f))
-            {
-                openUrl("https://open.spotify.com");
-            }
-
-            ImGui::Dummy(ImVec2(0, unit * 0.4f));
-
-            if (pillButton(tr(Text::Logout), false, width, unit * 2.8f))
-            {
-                logout();
-            }
         }
 
+        ImGui::Dummy(ImVec2(0, unit));
+    }
+
+    void App::drawSoundCard(float width)
+    {
+        if (!beginCard("sound_settings", width))
+        {
+            endCard();
+            return;
+        }
+
+        const float inner = ImGui::GetContentRegionAvail().x;
+        const float lineEnd = ImGui::GetCursorPosX() + inner;
+
+        ImGui::PushFont(fonts_.title);
+        ImGui::TextColored(TEXT_PRIMARY, "%s", tr(Text::BalancedVolume));
+        ImGui::PopFont();
+        ImGui::SameLine(lineEnd - ImGui::GetFrameHeight() * 1.8f);
+
+        if (toggle("normalize_enable", normalize_))
+        {
+            normalize_ = !normalize_;
+            dj_->local().setNormalize(normalize_);
+            saveSettings();
+        }
+
+        ImGui::PushFont(fonts_.small);
+        wrappedText(tr(Text::BalancedVolumeDescription), TEXT_SECONDARY, inner);
+        ImGui::PopFont();
+
+        drawEqualizer(inner);
+        endCard();
+    }
+
+    void App::drawPartyCard(float width)
+    {
+        if (beginCard("party", width))
+        {
+            const float lineEnd = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
+            ImGui::PushFont(fonts_.title);
+            ImGui::TextColored(TEXT_PRIMARY, "%s", tr(Text::PartyMode));
+            ImGui::PopFont();
+            ImGui::SameLine(lineEnd - ImGui::GetFrameHeight() * 1.8f);
+
+            if (toggle("party_toggle", partyMode_))
+            {
+                setPartyMode(!partyMode_);
+            }
+
+            ImGui::PushFont(fonts_.small);
+            wrappedText(tr(Text::PartyModeDescription), TEXT_SECONDARY, ImGui::GetContentRegionAvail().x);
+            ImGui::PopFont();
+        }
+
+        endCard();
+    }
+
+    void App::drawAccountCard(float width)
+    {
+        const float unit = ImGui::GetFontSize();
+
+        if (!beginCard("account", width))
+        {
+            endCard();
+            return;
+        }
+
+        const float inner = ImGui::GetContentRegionAvail().x;
+
+        ImGui::PushFont(fonts_.title);
+        ImGui::TextColored(TEXT_PRIMARY, "%s", tr(Text::Account));
+        ImGui::PopFont();
+        ImGui::Dummy(ImVec2(0, unit * 0.3f));
+
+        if (pillButton(tr(Text::OpenSpotify), false, inner, unit * 2.8f))
+        {
+            openUrl("https://open.spotify.com");
+        }
+
+        ImGui::Dummy(ImVec2(0, unit * 0.4f));
+
+        if (pillButton(tr(Text::Logout), false, inner, unit * 2.8f))
+        {
+            logout();
+        }
+
+        endCard();
+    }
+
+    void App::drawSettings(float width)
+    {
+        const float unit = ImGui::GetFontSize();
+        const float gap = unit * 0.6f;
+
+        ImGui::Dummy(ImVec2(0, unit * 0.4f));
+        ImGui::PushFont(fonts_.headline);
+        ImGui::TextColored(TEXT_PRIMARY, "%s", tr(Text::Settings));
+        ImGui::PopFont();
+        ImGui::Dummy(ImVec2(0, unit * 0.4f));
+
+        drawSourceCard(width);
+        ImGui::Dummy(ImVec2(0, gap));
+
+        if (localMode_)
+        {
+            drawSoundCard(width);
+            ImGui::Dummy(ImVec2(0, gap));
+        }
+
+        drawVoiceCard(width);
+        ImGui::Dummy(ImVec2(0, gap));
+        drawPartyCard(width);
+        ImGui::Dummy(ImVec2(0, gap));
+
+        if (!localMode_)
+        {
+            drawAccountCard(width);
+            ImGui::Dummy(ImVec2(0, gap));
+        }
+
+        if (beginCard("shortcuts", width))
+        {
+            ImGui::PushFont(fonts_.title);
+            ImGui::TextColored(TEXT_PRIMARY, "%s", tr(Text::ShortcutsTitle));
+            ImGui::PopFont();
+            ImGui::PushFont(fonts_.small);
+            wrappedText(tr(Text::ShortcutsHint), TEXT_SECONDARY, ImGui::GetContentRegionAvail().x);
+            ImGui::PopFont();
+        }
+
+        endCard();
         ImGui::Dummy(ImVec2(0, unit));
     }
 
@@ -3194,15 +3265,17 @@ namespace blitzdj::app
 
         const Item items[] = {
             {Page::Player, Icon::Music, Text::Player},
-            {Page::AutoDJ, Icon::Bolt, Text::AutoDJ},
             {Page::Search, Icon::Search, Text::Search},
-            {Page::Speakers, Icon::Speaker, Text::Speakers}
+            {Page::AutoDJ, Icon::Bolt, Text::AutoDJ},
+            {Page::Speakers, Icon::Speaker, Text::Speakers},
+            {Page::Settings, Icon::Settings, Text::Settings}
         };
 
-        const float itemWidth = std::min(display.x, unit * 40.0f) / 4.0f;
-        const float startX = (display.x - itemWidth * 4.0f) * 0.5f;
+        constexpr int count = static_cast<int>(sizeof(items) / sizeof(items[0]));
+        const float itemWidth = std::min(display.x, unit * 40.0f) / static_cast<float>(count);
+        const float startX = (display.x - itemWidth * static_cast<float>(count)) * 0.5f;
 
-        for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < count; ++i)
         {
             const auto& item = items[i];
             const bool selected = page_ == item.page;
@@ -3309,7 +3382,7 @@ namespace blitzdj::app
         ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, unit * 0.5f);
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
 
-        const char* const pageIds[] = {"page_player", "page_autodj", "page_search", "page_speakers"};
+        const char* const pageIds[] = {"page_player", "page_autodj", "page_search", "page_speakers", "page_settings"};
         ImGui::BeginChild(pageIds[static_cast<int>(page_)], ImVec2(display.x, display.y - navHeight - miniHeight), ImGuiChildFlags_AlwaysUseWindowPadding);
         ImGui::PopStyleVar(2);
 
@@ -3329,6 +3402,10 @@ namespace blitzdj::app
 
             case Page::Speakers:
                 drawSpeakers(pageWidth);
+                break;
+
+            case Page::Settings:
+                drawSettings(pageWidth);
                 break;
         }
 

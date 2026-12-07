@@ -54,7 +54,8 @@ namespace blitzdj::app
             Player,
             AutoDJ,
             Search,
-            Speakers
+            Speakers,
+            Settings
         };
 
         Fonts fonts_;
@@ -173,6 +174,10 @@ namespace blitzdj::app
         void scanLocal();
         void drawSourceCard(float width);
         void drawVoiceCard(float width);
+        void drawSoundCard(float width);
+        void drawPartyCard(float width);
+        void drawAccountCard(float width);
+        void drawSettings(float width);
 
         void refreshPlayback();
         void resetPlayback();

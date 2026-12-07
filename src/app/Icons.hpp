@@ -24,7 +24,8 @@ namespace blitzdj::app
         Refresh,
         Logout,
         Computer,
-        Phone
+        Phone,
+        Settings
     };
 
     void drawIcon(ImDrawList* drawList, Icon icon, ImVec2 center, float size, ImU32 color);

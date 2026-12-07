@@ -35,9 +35,9 @@ else()
 endif()
 
 if(BLITZDJ_MOBILE)
-    set(BLITZDJ_DEFAULT_CLI OFF)
+    set(BLITZDJ_DEFAULT_GUI OFF)
 else()
-    set(BLITZDJ_DEFAULT_CLI ON)
+    set(BLITZDJ_DEFAULT_GUI ON)
 endif()
 
 if(BLITZDJ_PLATFORM STREQUAL "Android")
@@ -53,8 +53,7 @@ option(BLITZDJ_ENABLE_LTO "Enable Release link-time optimization" ON)
 option(BLITZDJ_ENABLE_WARNINGS "Enable compiler warnings" ON)
 option(BLITZDJ_WARNINGS_AS_ERRORS "Treat warnings as errors" OFF)
 option(BLITZDJ_BUILD_TESTS "Build tests" OFF)
-option(BLITZDJ_BUILD_CLI "Build the terminal application" ${BLITZDJ_DEFAULT_CLI})
-option(BLITZDJ_BUILD_GUI "Build the desktop application" ${BLITZDJ_DEFAULT_CLI})
+option(BLITZDJ_BUILD_GUI "Build the desktop application" ${BLITZDJ_DEFAULT_GUI})
 option(BLITZDJ_USE_SYSTEM_JSON "Use system nlohmann_json" OFF)
 option(BLITZDJ_INSTALL_ASSETS "Install application assets" ON)
 option(BLITZDJ_BUNDLE_VOICE "Bundle the sherpa-onnx voice runtime with desktop builds" ON)
@@ -65,11 +64,6 @@ set(BLITZDJ_SPOTIFY_CLIENT_ID "7941be601f504eb39407677cd5738cb5" CACHE STRING "D
 
 set(BLITZDJ_HTTP_BACKEND "${BLITZDJ_DEFAULT_HTTP}" CACHE STRING "HTTP backend: curl, android or apple")
 set_property(CACHE BLITZDJ_HTTP_BACKEND PROPERTY STRINGS curl android apple)
-
-if(BLITZDJ_MOBILE AND BLITZDJ_BUILD_CLI)
-    message(STATUS "The terminal application is unavailable on ${BLITZDJ_PLATFORM}")
-    set(BLITZDJ_BUILD_CLI OFF CACHE BOOL "Build the terminal application" FORCE)
-endif()
 
 if(BLITZDJ_MOBILE AND BLITZDJ_BUILD_GUI)
     message(STATUS "The desktop application is unavailable on ${BLITZDJ_PLATFORM}")
@@ -368,21 +362,6 @@ if(BLITZDJ_PLATFORM STREQUAL "iOS")
     )
 endif()
 
-if(BLITZDJ_BUILD_CLI)
-    add_executable(BlitzDJ "${BLITZDJ_SOURCE_DIR}/Main.cpp")
-    target_link_libraries(BlitzDJ PRIVATE BlitzDJ::Core)
-    set_target_properties(BlitzDJ PROPERTIES OUTPUT_NAME "BlitzDJ")
-
-    if(WIN32)
-        target_link_libraries(BlitzDJ PRIVATE shell32)
-        target_compile_definitions(BlitzDJ PRIVATE _CRT_SECURE_NO_WARNINGS)
-
-        if(MSVC)
-            target_sources(BlitzDJ PRIVATE "${BLITZDJ_SOURCE_DIR}/Utf8.manifest")
-        endif()
-    endif()
-endif()
-
 if(BLITZDJ_ENABLE_WARNINGS)
     if(MSVC)
         set(BLITZDJ_WARNING_FLAGS /W4 /permissive- /utf-8 /EHsc)
@@ -399,10 +378,6 @@ if(BLITZDJ_ENABLE_WARNINGS)
     endif()
 
     target_compile_options(BlitzDJCore PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${BLITZDJ_WARNING_FLAGS}>)
-
-    if(TARGET BlitzDJ)
-        target_compile_options(BlitzDJ PRIVATE ${BLITZDJ_WARNING_FLAGS})
-    endif()
 elseif(MSVC)
     target_compile_options(BlitzDJCore PRIVATE /utf-8 /EHsc)
 endif()
@@ -528,10 +503,6 @@ if(BLITZDJ_ENABLE_LTO)
     if(BLITZDJ_IPO_SUPPORTED)
         set_property(TARGET BlitzDJCore PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
 
-        if(TARGET BlitzDJ)
-            set_property(TARGET BlitzDJ PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
-        endif()
-
         if(TARGET BlitzDJApp)
             set_property(TARGET BlitzDJApp PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
         endif()
@@ -540,25 +511,11 @@ if(BLITZDJ_ENABLE_LTO)
     endif()
 endif()
 
-if(TARGET BlitzDJ AND EXISTS "${BLITZDJ_ICON}")
-    add_custom_command(TARGET BlitzDJ POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:BlitzDJ>/assets"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${BLITZDJ_ICON}" "$<TARGET_FILE_DIR:BlitzDJ>/assets/icon.png"
-        COMMENT "Copying BlitzDJ icon"
-        VERBATIM
-    )
-endif()
-
 install(TARGETS BlitzDJCore
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
 )
-
-if(TARGET BlitzDJ)
-    install(TARGETS BlitzDJ RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
-    blitzdj_copy_voice_runtime(BlitzDJ)
-endif()
 
 install(FILES ${BLITZDJ_PUBLIC_HEADERS} "${BLITZDJ_INCLUDE_DIR}/module.modulemap" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/blitzdj")
 
@@ -566,7 +523,7 @@ if(BLITZDJ_INSTALL_ASSETS AND EXISTS "${BLITZDJ_ASSETS_DIR}")
     install(DIRECTORY "${BLITZDJ_ASSETS_DIR}/" DESTINATION "${CMAKE_INSTALL_DATADIR}/BlitzDJ/assets")
 endif()
 
-if(BLITZDJ_VOICE_RUNTIME_FILES AND (BLITZDJ_BUILD_GUI OR BLITZDJ_BUILD_CLI))
+if(BLITZDJ_VOICE_RUNTIME_FILES AND BLITZDJ_BUILD_GUI)
     install(FILES ${BLITZDJ_VOICE_RUNTIME_FILES} DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()
 
@@ -590,4 +547,4 @@ endif()
 
 include(CPack)
 
-message(STATUS "BlitzDJ ${PROJECT_VERSION} | ${BLITZDJ_PLATFORM} | HTTP: ${BLITZDJ_HTTP_BACKEND} | Bluetooth: ${BLITZDJ_HAS_BLUETOOTH} | CLI: ${BLITZDJ_BUILD_CLI} | App: ${BLITZDJ_BUILD_GUI}")
+message(STATUS "BlitzDJ ${PROJECT_VERSION} | ${BLITZDJ_PLATFORM} | HTTP: ${BLITZDJ_HTTP_BACKEND} | Bluetooth: ${BLITZDJ_HAS_BLUETOOTH} | App: ${BLITZDJ_BUILD_GUI}")

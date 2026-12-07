@@ -163,6 +163,19 @@ namespace blitzdj::app
                 list->AddRect(point(c, s, 7, 2), point(c, s, 17, 22), color, s * 0.08f, 0, stroke);
                 list->AddRectFilled(point(c, s, 10.5f, 18.5f), point(c, s, 13.5f, 19.5f), color);
                 break;
+
+            case Icon::Settings:
+                list->AddCircle(point(c, s, 12, 12), s * 6.0f / 24.0f, color, 24, stroke * 1.8f);
+
+                for (int tooth = 0; tooth < 8; ++tooth)
+                {
+                    const float angle = static_cast<float>(tooth) * 0.7853982f;
+                    const float x = std::cos(angle);
+                    const float y = std::sin(angle);
+                    list->AddLine(point(c, s, 12 + x * 6.5f, 12 + y * 6.5f), point(c, s, 12 + x * 10.0f, 12 + y * 10.0f), color, stroke * 1.8f);
+                }
+
+                break;
         }
     }
 }

@@ -34,7 +34,6 @@ android {
                 arguments += listOf(
                     "-DANDROID_STL=c++_static",
                     "-DBLITZDJ_ENABLE_BLUETOOTH=OFF",
-                    "-DBLITZDJ_BUILD_CLI=OFF",
                     "-DBLITZDJ_INSTALL_ASSETS=OFF"
                 )
             }

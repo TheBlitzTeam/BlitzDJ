@@ -130,7 +130,10 @@ namespace blitzdj::app
             "Treble: %+d dB",
             "Reset equalizer",
             "Avoid explicit songs",
-            "Shortcuts: Space play/pause • Left/Right seek 10 s • Ctrl+Left/Right previous/next • Up/Down volume • Ctrl+F search"
+            "Space: play or pause\nLeft / Right: seek 10 s\nCtrl+Left / Ctrl+Right: previous or next song\nUp / Down: volume\nCtrl+F: search",
+            "Settings",
+            "Account",
+            "Keyboard shortcuts"
         };
 
         constexpr const char* portugueseTexts[] = {
@@ -142,7 +145,7 @@ namespace blitzdj::app
             "Player",
             "AutoDJ",
             "Buscar",
-            "Caixas",
+            "Aparelhos",
             "TOCANDO AGORA",
             "Tocando em %s",
             "Nada tocando",
@@ -244,7 +247,10 @@ namespace blitzdj::app
             "Agudos: %+d dB",
             "Zerar equalizador",
             "Evitar músicas explícitas",
-            "Atalhos: Espaço toca/pausa • Esquerda/Direita pula 10 s • Ctrl+Esquerda/Direita troca de música • Cima/Baixo volume • Ctrl+F busca"
+            "Espaço: tocar ou pausar\nEsquerda / Direita: pular 10 s\nCtrl+Esquerda / Ctrl+Direita: música anterior ou próxima\nCima / Baixo: volume\nCtrl+F: buscar",
+            "Ajustes",
+            "Conta",
+            "Atalhos do teclado"
         };
 
         static_assert(sizeof(english) / sizeof(english[0]) == static_cast<int>(Text::Count));
