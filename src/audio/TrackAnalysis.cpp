@@ -12,6 +12,8 @@ namespace blitzdj
     {
         constexpr ma_uint32 ANALYSIS_RATE = 22050;
         constexpr int WINDOW_MS = 50;
+        constexpr int BODY_SEGMENTS = 3;
+        constexpr double PI = 3.14159265358979323846;
 
         struct Decoder
         {
@@ -94,11 +96,65 @@ namespace blitzdj
             return 0;
         }
 
+        struct Biquad
+        {
+            double b0 = 1.0;
+            double b1 = 0.0;
+            double b2 = 0.0;
+            double a1 = 0.0;
+            double a2 = 0.0;
+            double z1 = 0.0;
+            double z2 = 0.0;
+
+            double process(double input)
+            {
+                const double output = b0 * input + z1;
+                z1 = b1 * input - a1 * output + z2;
+                z2 = b2 * input - a2 * output;
+                return output;
+            }
+        };
+
+        Biquad highShelf(int sampleRate)
+        {
+            const double k = std::tan(PI * 1681.974450955533 / sampleRate);
+            const double q = 0.7071752369554196;
+            const double high = std::pow(10.0, 3.999843853973347 / 20.0);
+            const double band = std::pow(high, 0.4996667741545416);
+            const double a0 = 1.0 + k / q + k * k;
+
+            Biquad filter;
+            filter.b0 = (high + band * k / q + k * k) / a0;
+            filter.b1 = 2.0 * (k * k - high) / a0;
+            filter.b2 = (high - band * k / q + k * k) / a0;
+            filter.a1 = 2.0 * (k * k - 1.0) / a0;
+            filter.a2 = (1.0 - k / q + k * k) / a0;
+            return filter;
+        }
+
+        Biquad highPass(int sampleRate)
+        {
+            const double k = std::tan(PI * 38.13547087602444 / sampleRate);
+            const double q = 0.5003270373238773;
+            const double a0 = 1.0 + k / q + k * k;
+
+            Biquad filter;
+            filter.b0 = 1.0;
+            filter.b1 = -2.0;
+            filter.b2 = 1.0;
+            filter.a1 = 2.0 * (k * k - 1.0) / a0;
+            filter.a2 = (1.0 - k / q + k * k) / a0;
+            return filter;
+        }
+
         void measureLoudness(const std::vector<float>& samples, int sampleRate, const AnalysisOptions& options, TrackAnalysis& result)
         {
             const std::size_t window = static_cast<std::size_t>(std::max(1, sampleRate * WINDOW_MS / 1000));
             std::vector<double> powers;
             double peak = 0.0;
+            const bool weighted = sampleRate >= 8000;
+            Biquad shelf = weighted ? highShelf(sampleRate) : Biquad{};
+            Biquad pass = weighted ? highPass(sampleRate) : Biquad{};
 
             for (std::size_t start = 0; start + window <= samples.size(); start += window)
             {
@@ -107,7 +163,8 @@ namespace blitzdj
                 for (std::size_t i = start; i < start + window; ++i)
                 {
                     const double value = samples[i];
-                    sum += value * value;
+                    const double heard = pass.process(shelf.process(value));
+                    sum += heard * heard;
                     peak = std::max(peak, std::abs(value));
                 }
 
@@ -149,7 +206,7 @@ namespace blitzdj
                 }
             }
 
-            result.loudnessDb = 10.0 * std::log10(total / static_cast<double>(std::max<std::size_t>(1, count)));
+            result.loudnessDb = -0.691 + 10.0 * std::log10(total / static_cast<double>(std::max<std::size_t>(1, count)));
 
             double gain = std::clamp(options.targetDb - result.loudnessDb, -options.maxCutDb, options.maxBoostDb);
 
@@ -230,6 +287,25 @@ namespace blitzdj
 
         result.startMs = first >= head.size() ? 0 : millisecondsFor(first, ANALYSIS_RATE);
 
+        const auto bodyFrames = std::min(length, framesFor(options.bodyWindowMs));
+        std::vector<float> body;
+
+        if (bodyFrames == length)
+        {
+            body = decoder.read(0, length);
+        }
+        else
+        {
+            const auto segment = bodyFrames / BODY_SEGMENTS;
+
+            for (int i = 0; i < BODY_SEGMENTS; ++i)
+            {
+                const auto start = (length - segment) * static_cast<ma_uint64>(2 * i + 1) / (2 * BODY_SEGMENTS);
+                const auto part = decoder.read(start, segment);
+                body.insert(body.end(), part.begin(), part.end());
+            }
+        }
+
         const auto tailFrames = std::min(length, framesFor(options.tailWindowMs));
         const auto tailStart = length - tailFrames;
         const auto tail = decoder.read(tailStart, tailFrames);
@@ -237,10 +313,6 @@ namespace blitzdj
 
         result.endMs = last == 0 ? millisecondsFor(tailStart, ANALYSIS_RATE) : millisecondsFor(tailStart + last, ANALYSIS_RATE);
         result.endMs = std::clamp(result.endMs, result.startMs, result.lengthMs);
-
-        const auto bodyFrames = std::min(length, framesFor(options.bodyWindowMs));
-        const auto bodyStart = length > bodyFrames ? (length - bodyFrames) / 3 : 0;
-        const auto body = decoder.read(bodyStart, bodyFrames);
 
         measureLoudness(body, static_cast<int>(ANALYSIS_RATE), options, result);
         result.valid = true;

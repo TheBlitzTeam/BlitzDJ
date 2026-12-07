@@ -723,6 +723,7 @@ namespace blitzdj::app
 
         loggingIn_ = true;
         manualLogin_ = false;
+        manualLoginUrl_.clear();
         loginError_.clear();
         loginCancel_ = std::make_shared<std::atomic<bool>>(false);
 
@@ -755,17 +756,29 @@ namespace blitzdj::app
                 }
                 else
                 {
+                    main_.post([this, url]
+                    {
+                        manualLoginUrl_ = url;
+                    });
+
                     openUrl(url);
 
-                    const auto redirect = server.waitForRedirect(std::chrono::minutes(5), cancel.get());
+                    const auto redirect = server.waitForRedirect(std::chrono::minutes(5), cancel.get(), [this, &success, &error](const std::string& received)
+                    {
+                        const auto result = dj_->completeLogin(received);
+
+                        if (result)
+                        {
+                            success = result->empty();
+                            error = *result;
+                        }
+
+                        return result;
+                    });
+
                     server.stop();
 
-                    if (redirect)
-                    {
-                        success = dj_->handleRedirect(*redirect);
-                        error = success ? std::string() : dj_->getLastError();
-                    }
-                    else if (!cancel->load())
+                    if (!redirect && !cancel->load())
                     {
                         error = server.getLastError();
                     }
@@ -1565,6 +1578,25 @@ namespace blitzdj::app
             ImGui::TextColored(TEXT_PRIMARY, "%s", tr(Text::WaitingBrowser));
             ImGui::Dummy(ImVec2(0, unit * 0.6f));
             ImGui::SetCursorPosX(x);
+
+            if (!manualLoginUrl_.empty())
+            {
+                if (pillButton(tr(Text::OpenBrowserAgain), false, width, unit * 2.8f))
+                {
+                    openUrl(manualLoginUrl_);
+                }
+
+                ImGui::Dummy(ImVec2(0, unit * 0.3f));
+                ImGui::SetCursorPosX(x);
+
+                if (pillButton(tr(Text::CopyLoginLink), false, width, unit * 2.8f))
+                {
+                    ImGui::SetClipboardText(manualLoginUrl_.c_str());
+                }
+
+                ImGui::Dummy(ImVec2(0, unit * 0.3f));
+                ImGui::SetCursorPosX(x);
+            }
 
             if (pillButton(tr(Text::Cancel), false, width, unit * 3.0f))
             {

@@ -9,6 +9,7 @@ BlitzDJ is a C++17 core with a desktop app (and a terminal app), a native Androi
 - Automatic Spotify login with OAuth PKCE (no client secret needed) and saved sessions
 - Local mode: plays your own mp3, flac, wav and ogg files with miniaudio, no Spotify account or Bluetooth speaker needed
 - Local AutoDJ with crossfade, queue, shuffle, repeat and learning from skips, reading ID3, FLAC, Ogg and WAV tags
+- Local audio levels songs by perceived loudness, fades on pause, resume and seek, and uses a volume curve that follows hearing
 - DJ announcements with an offline male voice (Piper via sherpa-onnx): Portuguese uses "faber", English uses "ryan"
 - Better local audio: loudness normalization, equal-power crossfades, silence trimming, a master limiter and music ducking under the voice
 - AutoDJ that queues new tracks before the current one ends

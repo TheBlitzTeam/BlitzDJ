@@ -875,6 +875,8 @@ namespace
         std::filesystem::remove_all(directory);
     }
 
+    float peakOf(const std::vector<float>& samples);
+
     void testLocalPlayback()
     {
         const auto directory = std::filesystem::temp_directory_path() / "blitzdj-playback-test";
@@ -905,9 +907,16 @@ namespace
         check(playback && std::abs(playback->progressMs - 500) <= 30, "local progress advances");
 
         check(dj.pause(), "local pause");
-        dj.renderOffline(400);
-        check(dj.getPlayback() && std::abs(dj.getPlayback()->progressMs - playback->progressMs) <= 1 && !dj.isPlaying(), "paused progress holds");
+        const auto tail = dj.renderOffline(120);
+        check(peakOf(tail) > 0.001f, "pause fades instead of cutting");
+        const auto held = dj.getPlayback();
+        check(held && !dj.isPlaying() && held->progressMs - playback->progressMs <= 100, "pause stops after a short fade");
+        const auto silence = dj.renderOffline(400);
+        check(dj.getPlayback() && held && std::abs(dj.getPlayback()->progressMs - held->progressMs) <= 1, "paused progress holds");
+        check(!silence.empty() && peakOf(silence) < 0.001f, "paused output is silent");
         check(dj.play(), "local resume");
+        check(peakOf(dj.renderOffline(200)) > 0.05f, "sound is back after resume");
+        check(dj.pause() && dj.play() && peakOf(dj.renderOffline(200)) > 0.05f, "quick pause and resume keeps sound");
 
         check(dj.seek(1000), "local seek");
         check(dj.getPlayback() && std::abs(dj.getPlayback()->progressMs - 1000) <= 30, "seek position");
@@ -1188,9 +1197,13 @@ namespace
         check(extractTarBz2(compressBz2(tar), directory.string(), error), "tar.bz2 extracts");
         check(error.empty(), "no extraction error");
 
-        std::ifstream model(directory / "voice" / "model.onnx");
         std::string content;
-        std::getline(model, content);
+
+        {
+            std::ifstream model(directory / "voice" / "model.onnx");
+            std::getline(model, content);
+        }
+
         check(content == "model-bytes", "file content extracted");
         check(std::filesystem::exists(directory / longName), "gnu long names extracted");
 
@@ -1454,6 +1467,109 @@ namespace
         std::filesystem::remove_all(directory);
     }
 
+    void testLoginHandling()
+    {
+        std::vector<HttpRequest> log;
+
+        auto handler = [](const HttpRequest&)
+        {
+            HttpResponse response;
+            response.statusCode = 200;
+            response.body = R"({"access_token":"access","refresh_token":"refresh","expires_in":3600})";
+            return response;
+        };
+
+        BlitzDJConfig config;
+        config.clientId = "client";
+        config.autoDJ = true;
+
+        BlitzDJ dj(config);
+        dj.spotify().setHttpClient(std::make_unique<FakeHttpClient>(log, handler));
+        dj.initialize();
+
+        const auto state = queryValue(dj.getAuthorizationUrl(), "state");
+
+        check(!dj.completeLogin("http://127.0.0.1:8888/callback?code=abc&state=other"), "foreign state ignored");
+        check(!dj.completeLogin("http://127.0.0.1:8888/callback?state=" + state), "redirect without code ignored");
+
+        const auto result = dj.completeLogin("http://127.0.0.1:8888/callback?code=abc&state=" + state);
+        check(result && result->empty() && dj.isAuthenticated(), "login completed");
+
+        dj.logout();
+        check(!dj.isAuthenticated() && dj.spotify().isAutoDJEnabled(), "autodj still works after logout");
+
+        const auto second = queryValue(dj.getAuthorizationUrl(), "state");
+        const auto denied = dj.completeLogin("http://127.0.0.1:8888/callback?error=access_denied&state=" + second);
+        check(denied && denied->find("cancelled") != std::string::npos, "denied login explained");
+    }
+
+    void testLoudnessWeighting()
+    {
+        auto tone = [](double frequency)
+        {
+            std::vector<float> samples;
+
+            for (int i = 0; i < 22050 * 2; ++i)
+            {
+                samples.push_back(static_cast<float>(std::sin(2.0 * 3.14159265358979 * frequency * i / 22050.0) * 0.2));
+            }
+
+            return samples;
+        };
+
+        const auto bass = analyzeSamples(tone(40.0), 22050);
+        const auto presence = analyzeSamples(tone(3000.0), 22050);
+
+        check(presence.loudnessDb - bass.loudnessDb > 5.0, "loudness follows hearing, not raw level");
+    }
+
+    void testCallbackHandler()
+    {
+        OAuthCallbackServer server("http://127.0.0.1:18925/callback");
+
+        if (!server.start())
+        {
+            std::cerr << "Skipping callback handler test: " << server.getLastError() << "\n";
+            return;
+        }
+
+        HttpResponse bare;
+        HttpResponse foreign;
+        HttpResponse failed;
+
+        std::thread client([&]
+        {
+            auto http = createDefaultHttpClient();
+
+            HttpRequest request;
+            request.timeoutSeconds = 5;
+            request.url = "http://127.0.0.1:18925/callback";
+            bare = http->send(request);
+
+            request.url = "http://127.0.0.1:18925/callback?code=x&state=foreign";
+            foreign = http->send(request);
+
+            request.url = "http://127.0.0.1:18925/callback?code=x&state=mine";
+            failed = http->send(request);
+        });
+
+        const auto redirect = server.waitForRedirect(std::chrono::seconds(10), nullptr, [](const std::string& url) -> std::optional<std::string>
+        {
+            if (url.find("state=mine") == std::string::npos)
+            {
+                return std::nullopt;
+            }
+
+            return std::string("Token <rejected>");
+        });
+
+        client.join();
+
+        check(bare.statusCode == 400 && foreign.statusCode == 400, "stray callbacks do not end the login");
+        check(redirect && redirect->find("state=mine") != std::string::npos, "own callback accepted");
+        check(failed.body.find("Login failed") != std::string::npos && failed.body.find("Token &lt;rejected&gt;") != std::string::npos, "browser shows the real result");
+    }
+
     void testCallbackServer()
     {
         check(OAuthCallbackServer::supports("http://127.0.0.1:8888/callback"), "loopback supported");
@@ -1543,7 +1659,10 @@ int main()
     testRealVoice();
     testAnnouncerPhrases();
     testRealAnnouncements();
+    testLoginHandling();
+    testLoudnessWeighting();
     testCallbackServer();
+    testCallbackHandler();
     testBridge();
 
     if (failures == 0)

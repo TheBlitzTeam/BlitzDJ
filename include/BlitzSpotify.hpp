@@ -125,6 +125,8 @@ namespace blitzdj
 
         bool handleRedirect(const std::string& redirectUrl);
 
+        bool matchesPendingLogin(const std::string& redirectUrl) const;
+
         bool refreshAccessToken();
         bool isAuthenticated() const;
 

@@ -174,6 +174,16 @@ namespace blitzdj
         return spotify_.handleRedirect(redirectUrl);
     }
 
+    std::optional<std::string> BlitzDJ::completeLogin(const std::string& redirectUrl)
+    {
+        if (!spotify_.matchesPendingLogin(redirectUrl))
+        {
+            return std::nullopt;
+        }
+
+        return spotify_.handleRedirect(redirectUrl) ? std::string() : spotify_.getLastError();
+    }
+
     bool BlitzDJ::isAuthenticated() const
     {
         return spotify_.isAuthenticated();
@@ -183,6 +193,7 @@ namespace blitzdj
     {
         stop();
         spotify_.logout();
+        spotify_.enableAutoDJ(autoDJEnabled_.load());
         ai_.clearHistory();
         ai_.setSeedArtists({});
         seeded_.store(false);

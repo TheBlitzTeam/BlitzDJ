@@ -83,6 +83,8 @@ namespace blitzdj
 
         bool handleRedirect(const std::string& redirectUrl);
 
+        std::optional<std::string> completeLogin(const std::string& redirectUrl);
+
         bool isAuthenticated() const;
 
         void logout();

@@ -240,7 +240,15 @@ namespace
             << "If the browser did not open, use this URL:\n"
             << url << "\n\n" << std::flush;
 
-        const auto redirect = server.waitForRedirect(std::chrono::minutes(3));
+        bool connected = false;
+
+        const auto redirect = server.waitForRedirect(std::chrono::minutes(3), nullptr, [&dj, &connected](const std::string& received)
+        {
+            const auto result = dj.completeLogin(received);
+            connected = result && result->empty();
+            return result;
+        });
+
         server.stop();
 
         if (!redirect)
@@ -249,7 +257,7 @@ namespace
             return manualLogin(dj, url);
         }
 
-        return dj.handleRedirect(*redirect);
+        return connected;
     }
 
     void spotifyLogin(BlitzDJ& dj)

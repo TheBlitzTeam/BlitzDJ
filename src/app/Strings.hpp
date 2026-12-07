@@ -71,6 +71,7 @@ namespace blitzdj::app
         PasteUrlHint,
         FinishLogin,
         OpenBrowserAgain,
+        CopyLoginLink,
         PlayingAudio,
         SystemOutput,
         NoConnectedSpeakers,

@@ -133,6 +133,39 @@ namespace blitzdj
                    "<h1>" + title + "</h1><p>" + message + "</p></div></body></html>";
         }
 
+        std::string escapeHtml(const std::string& text)
+        {
+            std::string result;
+
+            for (char c : text)
+            {
+                if (c == '&')
+                {
+                    result += "&amp;";
+                }
+                else if (c == '<')
+                {
+                    result += "&lt;";
+                }
+                else if (c == '>')
+                {
+                    result += "&gt;";
+                }
+                else
+                {
+                    result.push_back(c);
+                }
+            }
+
+            return result;
+        }
+
+        bool hasParameter(const std::string& target, const std::string& name)
+        {
+            return target.find("?" + name + "=") != std::string::npos ||
+                target.find("&" + name + "=") != std::string::npos;
+        }
+
         void respond(NativeSocket socket, int status, const std::string& reason, const std::string& body)
         {
             sendAll(socket,
@@ -258,7 +291,8 @@ namespace blitzdj
 
     std::optional<std::string> OAuthCallbackServer::waitForRedirect(
         std::chrono::seconds timeout,
-        const std::atomic<bool>* cancel
+        const std::atomic<bool>* cancel,
+        const RedirectHandler& handler
     )
     {
         if (!isListening() && !start())
@@ -299,7 +333,7 @@ namespace blitzdj
                 continue;
             }
 
-            auto redirect = handleClient(static_cast<std::intptr_t>(client));
+            auto redirect = handleClient(static_cast<std::intptr_t>(client), handler);
             closeSocket(client);
 
             if (redirect)
@@ -312,7 +346,10 @@ namespace blitzdj
         return std::nullopt;
     }
 
-    std::optional<std::string> OAuthCallbackServer::handleClient(std::intptr_t clientHandle)
+    std::optional<std::string> OAuthCallbackServer::handleClient(
+        std::intptr_t clientHandle,
+        const RedirectHandler& handler
+    )
     {
         const NativeSocket client = toNative(clientHandle);
 
@@ -362,18 +399,44 @@ namespace blitzdj
             return std::nullopt;
         }
 
-        const bool denied = target.find("error=") != std::string::npos;
+        const bool denied = hasParameter(target, "error");
+
+        if (!denied && !hasParameter(target, "code"))
+        {
+            respond(client, 400, "Bad Request", page("BlitzDJ", "Invalid request."));
+            return std::nullopt;
+        }
+
+        const std::string redirect = "http://" + host_ + ":" + std::to_string(port_) + target;
+        std::string failure;
+
+        if (handler)
+        {
+            const auto result = handler(redirect);
+
+            if (!result)
+            {
+                respond(client, 400, "Bad Request", page("BlitzDJ", "This login link is no longer valid."));
+                return std::nullopt;
+            }
+
+            failure = *result;
+        }
 
         if (denied)
         {
             respond(client, 200, "OK", page("Login cancelled", "You can close this tab and return to BlitzDJ."));
+        }
+        else if (!failure.empty())
+        {
+            respond(client, 200, "OK", page("Login failed", escapeHtml(failure)));
         }
         else
         {
             respond(client, 200, "OK", page("Spotify authorized", "You can close this tab and return to BlitzDJ."));
         }
 
-        return "http://" + host_ + ":" + std::to_string(port_) + target;
+        return redirect;
     }
 
     const std::string& OAuthCallbackServer::getLastError() const

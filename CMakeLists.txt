@@ -345,6 +345,7 @@ endif()
 
 if(WIN32)
     target_link_libraries(BlitzDJCore PUBLIC ws2_32 ole32)
+    target_compile_definitions(BlitzDJCore PRIVATE NOMINMAX)
 endif()
 
 if(BLITZDJ_PLATFORM STREQUAL "macOS")

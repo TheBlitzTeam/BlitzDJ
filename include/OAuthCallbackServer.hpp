@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -24,9 +25,12 @@ namespace blitzdj
 
         bool isListening() const;
 
+        using RedirectHandler = std::function<std::optional<std::string>(const std::string& redirectUrl)>;
+
         std::optional<std::string> waitForRedirect(
             std::chrono::seconds timeout,
-            const std::atomic<bool>* cancel = nullptr
+            const std::atomic<bool>* cancel = nullptr,
+            const RedirectHandler& handler = nullptr
         );
 
         const std::string& getLastError() const;
@@ -42,6 +46,6 @@ namespace blitzdj
 
         std::string lastError_;
 
-        std::optional<std::string> handleClient(std::intptr_t client);
+        std::optional<std::string> handleClient(std::intptr_t client, const RedirectHandler& handler);
     };
 }

@@ -33,6 +33,8 @@ namespace blitzdj
         constexpr int MAX_LEADING_TRIM_MS = 8000;
         constexpr int DUCK_IN_MS = 350;
         constexpr int DUCK_OUT_MS = 900;
+        constexpr int PAUSE_FADE_MS = 80;
+        constexpr int SEEK_FADE_MS = 40;
         constexpr float LIMITER_THRESHOLD = 0.94f;
         constexpr double LIMITER_RELEASE_SECONDS = 0.2;
         constexpr double HALF_PI = 1.57079632679489661923;
@@ -201,6 +203,12 @@ namespace blitzdj
             Skip,
             Direct
         };
+
+        float volumeGain(int volume)
+        {
+            const float level = static_cast<float>(volume) / 100.0f;
+            return level * level;
+        }
 
         std::string fileError(const std::string& path, ma_result result)
         {
@@ -1162,6 +1170,7 @@ namespace blitzdj
         engineConfig.channels = impl_->config.channels;
         engineConfig.sampleRate = impl_->config.sampleRate;
         engineConfig.defaultVolumeSmoothTimeInPCMFrames = impl_->config.sampleRate / 100;
+        engineConfig.resourceManagerResampling.linear.lpfOrder = MA_MAX_FILTER_ORDER;
 
         auto engine = std::make_unique<ma_engine>();
         const ma_result result = ma_engine_init(&engineConfig, engine.get());
@@ -1182,7 +1191,7 @@ namespace blitzdj
             return false;
         }
 
-        ma_engine_set_volume(impl_->engine.get(), static_cast<float>(impl_->volume) / 100.0f);
+        ma_engine_set_volume(impl_->engine.get(), volumeGain(impl_->volume));
         impl_->initialized = true;
         impl_->lastError.clear();
 
@@ -1313,6 +1322,8 @@ namespace blitzdj
             if (impl_->current && impl_->paused)
             {
                 impl_->current->apply(impl_->now());
+                ma_sound_reset_stop_time(impl_->current->sound.get());
+                ma_sound_set_fade_in_milliseconds(impl_->current->sound.get(), -1.0f, 1.0f, PAUSE_FADE_MS);
                 ma_sound_start(impl_->current->sound.get());
                 impl_->paused = false;
                 return true;
@@ -1340,7 +1351,11 @@ namespace blitzdj
             return false;
         }
 
-        ma_sound_stop(impl_->current->sound.get());
+        if (!impl_->paused)
+        {
+            ma_sound_stop_with_fade_in_milliseconds(impl_->current->sound.get(), PAUSE_FADE_MS);
+        }
+
         impl_->fading.clear();
         impl_->stopVoices();
         impl_->paused = true;
@@ -1465,7 +1480,18 @@ namespace blitzdj
 
         const float seconds = static_cast<float>(std::max(0, positionMs)) / 1000.0f;
         impl_->current->transitionTried = false;
-        return ma_sound_seek_to_second(impl_->current->sound.get(), seconds) == MA_SUCCESS;
+
+        if (ma_sound_seek_to_second(impl_->current->sound.get(), seconds) != MA_SUCCESS)
+        {
+            return false;
+        }
+
+        if (!impl_->paused)
+        {
+            ma_sound_set_fade_in_milliseconds(impl_->current->sound.get(), 0.0f, 1.0f, SEEK_FADE_MS);
+        }
+
+        return true;
     }
 
     bool LocalDJ::setVolume(int volume)
@@ -1482,7 +1508,7 @@ namespace blitzdj
 
         if (impl_->engine)
         {
-            ma_engine_set_volume(impl_->engine.get(), static_cast<float>(volume) / 100.0f);
+            ma_engine_set_volume(impl_->engine.get(), volumeGain(volume));
         }
 
         return true;

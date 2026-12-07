@@ -159,6 +159,34 @@ namespace blitzdj
             return snippet;
         }
 
+        std::string redirectValue(const std::string& redirectUrl, const std::string& name)
+        {
+            const auto start = redirectUrl.find_first_of("?#");
+            std::size_t position = start == std::string::npos ? 0 : start + 1;
+
+            while (position <= redirectUrl.size())
+            {
+                auto end = redirectUrl.find_first_of("&#", position);
+
+                if (end == std::string::npos)
+                {
+                    end = redirectUrl.size();
+                }
+
+                const auto pair = redirectUrl.substr(position, end - position);
+                const auto equals = pair.find('=');
+
+                if (equals != std::string::npos && pair.substr(0, equals) == name)
+                {
+                    return BlitzSpotify::urlDecode(pair.substr(equals + 1));
+                }
+
+                position = end + 1;
+            }
+
+            return {};
+        }
+
         std::string randomToken(std::size_t bytes)
         {
             const auto data = crypto::randomBytes(bytes);
@@ -438,6 +466,12 @@ namespace blitzdj
                 setError("Could not write Spotify session file.");
                 return false;
             }
+
+#ifndef _WIN32
+            std::filesystem::permissions(temporary,
+                std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+                std::filesystem::perm_options::replace, error);
+#endif
 
             file << data.dump(2);
         }
@@ -780,62 +814,32 @@ namespace blitzdj
         return updateTokens(response.data);
     }
 
+    bool BlitzSpotify::matchesPendingLogin(const std::string& redirectUrl) const
+    {
+        const auto state = redirectValue(redirectUrl, "state");
+
+        if (state.empty() || (redirectValue(redirectUrl, "code").empty() && redirectValue(redirectUrl, "error").empty()))
+        {
+            return false;
+        }
+
+        Lock lock(mutex_);
+        return state == oauthState_;
+    }
+
     bool BlitzSpotify::handleRedirect(const std::string& redirectUrl)
     {
-        std::string query = redirectUrl;
-
-        const auto start = query.find_first_of("?#");
-
-        if (start != std::string::npos)
-        {
-            query = query.substr(start + 1);
-        }
-
-        std::string code;
-        std::string state;
-        std::string error;
-
-        std::size_t position = 0;
-
-        while (position <= query.size())
-        {
-            auto end = query.find_first_of("&#", position);
-
-            if (end == std::string::npos)
-            {
-                end = query.size();
-            }
-
-            const auto pair = query.substr(position, end - position);
-            const auto equals = pair.find('=');
-
-            if (equals != std::string::npos)
-            {
-                const auto key = pair.substr(0, equals);
-                const auto value = urlDecode(pair.substr(equals + 1));
-
-                if (key == "code")
-                {
-                    code = value;
-                }
-                else if (key == "state")
-                {
-                    state = value;
-                }
-                else if (key == "error")
-                {
-                    error = value;
-                }
-            }
-
-            position = end + 1;
-        }
+        const auto code = redirectValue(redirectUrl, "code");
+        const auto state = redirectValue(redirectUrl, "state");
+        const auto error = redirectValue(redirectUrl, "error");
 
         Lock lock(mutex_);
 
         if (!error.empty())
         {
-            setError("Spotify authorization failed: " + error);
+            setError(error == "access_denied"
+                ? std::string("Login was cancelled on Spotify.")
+                : "Spotify authorization failed: " + error);
             return false;
         }
 
