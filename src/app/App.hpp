@@ -98,6 +98,16 @@ namespace blitzdj::app
 
         bool autoDJ_ = false;
         bool partyMode_ = false;
+        bool pendingPartyAutoDJ_ = false;
+        std::optional<SpotifyTrack> upNext_;
+        int generation_ = 0;
+
+        int localVolume_ = 100;
+        bool localShuffle_ = false;
+        std::string localRepeat_ = "off";
+        Equalizer equalizer_;
+
+        bool focusSearch_ = false;
 
         float seekFraction_ = 0.0f;
         bool seeking_ = false;
@@ -136,6 +146,7 @@ namespace blitzdj::app
         Clock::time_point toastUntil_ = Clock::time_point{};
 
         std::vector<std::string> connectedSpeakers_;
+        std::vector<std::string> releasedSpeakers_;
         std::string lostSpeaker_;
         bool resumeAfterReconnect_ = false;
         Clock::time_point lastSpeakerCheck_ = Clock::time_point{};
@@ -164,6 +175,16 @@ namespace blitzdj::app
         void drawVoiceCard(float width);
 
         void refreshPlayback();
+        void resetPlayback();
+        void applyLocalState();
+        void togglePlayback();
+        void seekTo(int position);
+        void changeVolume(int volume);
+        void handleShortcuts();
+        void restorePartyAutoDJ();
+        void releaseSpeaker(const std::string& id);
+        void claimSpeaker(const std::string& id);
+        void drawEqualizer(float width);
         void loadQueue();
         void loadSuggestions();
         void search();

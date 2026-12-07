@@ -4,6 +4,7 @@
 #include "miniaudio.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -38,6 +39,11 @@ namespace blitzdj
         constexpr float LIMITER_THRESHOLD = 0.94f;
         constexpr double LIMITER_RELEASE_SECONDS = 0.2;
         constexpr double HALF_PI = 1.57079632679489661923;
+        constexpr double PI = 2.0 * HALF_PI;
+        constexpr float EQUALIZER_LIMIT_DB = 12.0f;
+        constexpr float EQUALIZER_SMOOTHING = 0.25f;
+        constexpr int EQUALIZER_BANDS = 3;
+        constexpr ma_uint32 EQUALIZER_BLOCK = 256;
 
         struct SoundDeleter
         {
@@ -195,6 +201,136 @@ namespace blitzdj
             0
         };
 
+        struct BandFilter
+        {
+            double b0 = 1.0;
+            double b1 = 0.0;
+            double b2 = 0.0;
+            double a1 = 0.0;
+            double a2 = 0.0;
+            std::array<double, MA_MAX_CHANNELS> z1{};
+            std::array<double, MA_MAX_CHANNELS> z2{};
+
+            void design(int band, double gainDb, double sampleRate)
+            {
+                const double frequency = std::min(band == 0 ? 120.0 : (band == 1 ? 1000.0 : 6000.0), sampleRate * 0.45);
+                const double a = std::pow(10.0, gainDb / 40.0);
+                const double w = 2.0 * PI * frequency / sampleRate;
+                const double c = std::cos(w);
+                const double alpha = std::sin(w) / (band == 1 ? 1.4 : std::sqrt(2.0));
+                const double root = 2.0 * std::sqrt(a) * alpha;
+                double a0 = 1.0;
+
+                if (band == 1)
+                {
+                    a0 = 1.0 + alpha / a;
+                    b0 = 1.0 + alpha * a;
+                    b1 = -2.0 * c;
+                    b2 = 1.0 - alpha * a;
+                    a1 = -2.0 * c;
+                    a2 = 1.0 - alpha / a;
+                }
+                else
+                {
+                    const double side = band == 0 ? 1.0 : -1.0;
+                    a0 = (a + 1.0) + side * (a - 1.0) * c + root;
+                    b0 = a * ((a + 1.0) - side * (a - 1.0) * c + root);
+                    b1 = side * 2.0 * a * ((a - 1.0) - side * (a + 1.0) * c);
+                    b2 = a * ((a + 1.0) - side * (a - 1.0) * c - root);
+                    a1 = side * -2.0 * ((a - 1.0) + side * (a + 1.0) * c);
+                    a2 = (a + 1.0) + side * (a - 1.0) * c - root;
+                }
+
+                b0 /= a0;
+                b1 /= a0;
+                b2 /= a0;
+                a1 /= a0;
+                a2 /= a0;
+            }
+
+            double process(double input, ma_uint32 channel)
+            {
+                const double output = b0 * input + z1[channel];
+                z1[channel] = b1 * input - a1 * output + z2[channel];
+                z2[channel] = b2 * input - a2 * output;
+                return output;
+            }
+        };
+
+        struct EqualizerNode
+        {
+            ma_node_base base;
+            ma_uint32 channels = 2;
+            double sampleRate = 48000.0;
+            std::array<std::atomic<float>, EQUALIZER_BANDS> target{};
+            std::array<float, EQUALIZER_BANDS> applied{};
+            std::array<BandFilter, EQUALIZER_BANDS> filters{};
+        };
+
+        void processEqualizer(ma_node* node, const float** framesIn, ma_uint32* frameCountIn, float** framesOut, ma_uint32* frameCountOut)
+        {
+            auto* equalizer = reinterpret_cast<EqualizerNode*>(node);
+            const ma_uint32 frames = std::min(*frameCountIn, *frameCountOut);
+            const ma_uint32 channels = std::min<ma_uint32>(equalizer->channels, MA_MAX_CHANNELS);
+            const float* input = framesIn[0];
+            float* output = framesOut[0];
+
+            for (ma_uint32 start = 0; start < frames; start += EQUALIZER_BLOCK)
+            {
+                const ma_uint32 end = std::min(frames, start + EQUALIZER_BLOCK);
+
+                for (int band = 0; band < EQUALIZER_BANDS; ++band)
+                {
+                    const float wanted = equalizer->target[band].load(std::memory_order_relaxed);
+                    float& value = equalizer->applied[band];
+
+                    if (value == wanted)
+                    {
+                        continue;
+                    }
+
+                    value = std::abs(wanted - value) < 0.05f ? wanted : value + (wanted - value) * EQUALIZER_SMOOTHING;
+                    equalizer->filters[band].design(band, value, equalizer->sampleRate);
+                }
+
+                for (ma_uint32 frame = start; frame < end; ++frame)
+                {
+                    for (ma_uint32 channel = 0; channel < channels; ++channel)
+                    {
+                        double sample = input[frame * channels + channel];
+
+                        for (auto& filter : equalizer->filters)
+                        {
+                            sample = filter.process(sample, channel);
+                        }
+
+                        output[frame * channels + channel] = static_cast<float>(sample);
+                    }
+                }
+            }
+
+            *frameCountIn = frames;
+            *frameCountOut = frames;
+        }
+
+        ma_node_vtable equalizerVtable = {
+            processEqualizer,
+            nullptr,
+            1,
+            1,
+            0
+        };
+
+        Equalizer clampEqualizer(const Equalizer& value)
+        {
+            const auto limit = [](float gain)
+            {
+                return std::isfinite(gain) ? std::clamp(gain, -EQUALIZER_LIMIT_DB, EQUALIZER_LIMIT_DB) : 0.0f;
+            };
+
+            return Equalizer{limit(value.bassDb), limit(value.midDb), limit(value.trebleDb)};
+        }
+
         enum class Transition
         {
             Start,
@@ -234,6 +370,8 @@ namespace blitzdj
         std::unique_ptr<ma_sound_group> musicGroup;
         std::unique_ptr<ma_sound_group> voiceGroup;
         std::unique_ptr<LimiterNode> limiter;
+        std::unique_ptr<EqualizerNode> equalizerNode;
+        Equalizer equalizer;
         bool initialized = false;
 
         std::vector<SpotifyTrack> library;
@@ -289,6 +427,19 @@ namespace blitzdj
             normalize = config.normalize;
             volume = std::clamp(config.volume, 0, 100);
             crossfadeMs = std::max(0, config.crossfadeMs);
+            equalizer = clampEqualizer(config.equalizer);
+        }
+
+        void applyEqualizer()
+        {
+            if (!equalizerNode)
+            {
+                return;
+            }
+
+            equalizerNode->target[0].store(equalizer.bassDb);
+            equalizerNode->target[1].store(equalizer.midDb);
+            equalizerNode->target[2].store(equalizer.trebleDb);
         }
 
         void setError(const std::string& message)
@@ -311,6 +462,7 @@ namespace blitzdj
                 index[library[i].id] = i;
             }
 
+            broken.clear();
             planned.reset();
         }
 
@@ -505,7 +657,7 @@ namespace blitzdj
 
             float seconds = 0.0f;
 
-            if (track.durationMs <= 0 && ma_sound_get_length_in_seconds(deck.sound.get(), &seconds) == MA_SUCCESS && seconds > 0.0f)
+            if (ma_sound_get_length_in_seconds(deck.sound.get(), &seconds) == MA_SUCCESS && seconds > 0.0f)
             {
                 deck.lengthMs = static_cast<int>(seconds * 1000.0f);
             }
@@ -785,7 +937,7 @@ namespace blitzdj
                     return false;
                 }
 
-                file << ai.exportProfile().dump();
+                file << ai.exportProfile().dump(-1, ' ', false, Json::error_handler_t::replace);
             }
 
             std::filesystem::rename(std::filesystem::u8path(temporary), path, error);
@@ -897,6 +1049,11 @@ namespace blitzdj
             else if (transition == Transition::Skip || transition == Transition::Direct)
             {
                 fadeMs = paused ? 0 : std::max(0, config.skipFadeMs);
+            }
+
+            if (transition == Transition::Skip || transition == Transition::Direct)
+            {
+                stopVoices();
             }
 
             if (current)
@@ -1115,7 +1272,30 @@ namespace blitzdj
             ma_node_attach_output_bus(&limiter->base, 0, ma_engine_get_endpoint(engine.get()), 0);
             ma_node_attach_output_bus(musicGroup.get(), 0, &limiter->base, 0);
             ma_node_attach_output_bus(voiceGroup.get(), 0, &limiter->base, 0);
+            setupEqualizer(channels);
             return true;
+        }
+
+        void setupEqualizer(ma_uint32 channels)
+        {
+            equalizerNode = std::make_unique<EqualizerNode>();
+            equalizerNode->channels = channels;
+            equalizerNode->sampleRate = ma_engine_get_sample_rate(engine.get());
+
+            ma_node_config nodeConfig = ma_node_config_init();
+            nodeConfig.vtable = &equalizerVtable;
+            nodeConfig.pInputChannels = &channels;
+            nodeConfig.pOutputChannels = &channels;
+
+            if (ma_node_init(ma_engine_get_node_graph(engine.get()), &nodeConfig, nullptr, &equalizerNode->base) != MA_SUCCESS)
+            {
+                equalizerNode.reset();
+                return;
+            }
+
+            applyEqualizer();
+            ma_node_attach_output_bus(&equalizerNode->base, 0, &limiter->base, 0);
+            ma_node_attach_output_bus(musicGroup.get(), 0, &equalizerNode->base, 0);
         }
 
         void teardownGraph()
@@ -1135,6 +1315,12 @@ namespace blitzdj
             {
                 ma_sound_group_uninit(musicGroup.get());
                 musicGroup.reset();
+            }
+
+            if (equalizerNode)
+            {
+                ma_node_uninit(&equalizerNode->base, nullptr);
+                equalizerNode.reset();
             }
 
             if (limiter)
@@ -1560,6 +1746,19 @@ namespace blitzdj
         return impl_->crossfadeMs;
     }
 
+    void LocalDJ::setEqualizer(const Equalizer& equalizer)
+    {
+        Lock lock(impl_->mutex);
+        impl_->equalizer = clampEqualizer(equalizer);
+        impl_->applyEqualizer();
+    }
+
+    Equalizer LocalDJ::getEqualizer() const
+    {
+        Lock lock(impl_->mutex);
+        return impl_->equalizer;
+    }
+
     void LocalDJ::setAutoDJ(bool enabled)
     {
         Lock lock(impl_->mutex);
@@ -1800,6 +1999,8 @@ namespace blitzdj
             impl_->setError("Could not play the DJ voice.");
             return false;
         }
+
+        impl_->voices.clear();
 
         if (impl_->current && !impl_->paused)
         {

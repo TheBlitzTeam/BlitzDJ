@@ -246,6 +246,9 @@ int main()
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
             glfwSwapBuffers(window);
         }
+
+        glfwHideWindow(window);
+        glfwPollEvents();
     }
 
     ImGui_ImplOpenGL3_Shutdown();

@@ -1486,6 +1486,26 @@ namespace blitzdj
         return tracks;
     }
 
+    void BlitzSpotify::adoptActiveDevice(const SpotifyPlayback& playback)
+    {
+        const auto& device = playback.device;
+
+        if (!playback.playing || !device.active || device.restricted || device.id.empty())
+        {
+            return;
+        }
+
+        Lock lock(mutex_);
+
+        if (deviceId_.empty() || deviceId_ == device.id)
+        {
+            return;
+        }
+
+        deviceId_ = device.id;
+        saveSession();
+    }
+
     std::optional<SpotifyPlayback> BlitzSpotify::getPlayback()
     {
         const auto response = request("GET", "/me/player?market=from_token");
@@ -1495,7 +1515,9 @@ namespace blitzdj
             return std::nullopt;
         }
 
-        return parsePlayback(response.data);
+        auto playback = parsePlayback(response.data);
+        adoptActiveDevice(playback);
+        return playback;
     }
 
     std::optional<SpotifyTrack> BlitzSpotify::getCurrentTrack()

@@ -376,6 +376,10 @@ if(BLITZDJ_BUILD_CLI)
     if(WIN32)
         target_link_libraries(BlitzDJ PRIVATE shell32)
         target_compile_definitions(BlitzDJ PRIVATE _CRT_SECURE_NO_WARNINGS)
+
+        if(MSVC)
+            target_sources(BlitzDJ PRIVATE "${BLITZDJ_SOURCE_DIR}/Utf8.manifest")
+        endif()
     endif()
 endif()
 
@@ -500,6 +504,7 @@ if(BLITZDJ_BUILD_GUI)
 
         if(MSVC)
             target_link_options(BlitzDJApp PRIVATE "/ENTRY:mainCRTStartup")
+            target_sources(BlitzDJApp PRIVATE "${BLITZDJ_SOURCE_DIR}/Utf8.manifest")
         else()
             target_link_options(BlitzDJApp PRIVATE "-mwindows")
         endif()

@@ -5,6 +5,8 @@
 #include "Platform.hpp"
 #include "Strings.hpp"
 
+#include <imgui_internal.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -101,6 +103,46 @@ namespace blitzdj::app
             char buffer[256];
             std::snprintf(buffer, sizeof(buffer), pattern, value);
             return buffer;
+        }
+
+        std::string primaryArtist(const SpotifyTrack& track)
+        {
+            return track.artists.empty() ? track.artist.substr(0, track.artist.find(',')) : track.artists.front();
+        }
+
+        std::string normalizeArtist(const std::string& value)
+        {
+            std::size_t start = 0;
+            std::size_t end = value.size();
+
+            while (start < end && std::isspace(static_cast<unsigned char>(value[start])))
+            {
+                ++start;
+            }
+
+            while (end > start && std::isspace(static_cast<unsigned char>(value[end - 1])))
+            {
+                --end;
+            }
+
+            std::string result = value.substr(start, end - start);
+            std::transform(result.begin(), result.end(), result.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return result;
+        }
+
+        void pushSliderStyle()
+        {
+            ImGui::PushStyleColor(ImGuiCol_FrameBg, SURFACE_HIGH);
+            ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, SURFACE_HIGH);
+            ImGui::PushStyleColor(ImGuiCol_FrameBgActive, SURFACE_HIGH);
+            ImGui::PushStyleColor(ImGuiCol_SliderGrab, ACCENT);
+            ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ACCENT);
+            ImGui::PushStyleColor(ImGuiCol_Text, TEXT_PRIMARY);
+        }
+
+        void popSliderStyle()
+        {
+            ImGui::PopStyleColor(6);
         }
 
         std::filesystem::path defaultMusicFolder()
@@ -438,16 +480,6 @@ namespace blitzdj::app
         {
             loginCancel_->store(true);
         }
-
-        if (dj_)
-        {
-            dj_->stop();
-        }
-
-        if (bluetooth_)
-        {
-            bluetooth_->shutdown();
-        }
     }
 
     bool App::initialize()
@@ -501,12 +533,14 @@ namespace blitzdj::app
         {
             if (artist.is_string())
             {
-                dj_->ai().addFavoriteArtist(artist.get<std::string>());
+                dj_->addFavoriteArtist(artist.get<std::string>());
             }
         }
 
         std::snprintf(queryBuffer_, sizeof(queryBuffer_), "%s", config.searchQuery.c_str());
         partyMode_ = settings_.value("party_mode", false);
+        pendingPartyAutoDJ_ = partyMode_;
+        dj_->setAvoidExplicit(settings_.value("avoid_explicit", false));
         proximityConnect_ = settings_.value("proximity_connect", false);
 
         BluetoothConfig bluetoothConfig;
@@ -534,6 +568,24 @@ namespace blitzdj::app
         crossfadeSeconds_ = std::clamp(settings_.value("crossfade_ms", 6000) / 1000, 0, 12);
         dj_->local().setCrossfade(crossfadeSeconds_ * 1000);
 
+        equalizer_.bassDb = std::clamp(settings_.value("eq_bass", 0.0f), -12.0f, 12.0f);
+        equalizer_.midDb = std::clamp(settings_.value("eq_mid", 0.0f), -12.0f, 12.0f);
+        equalizer_.trebleDb = std::clamp(settings_.value("eq_treble", 0.0f), -12.0f, 12.0f);
+        dj_->local().setEqualizer(equalizer_);
+
+        localVolume_ = std::clamp(settings_.value("local_volume", 100), 0, 100);
+        localShuffle_ = settings_.value("local_shuffle", false);
+        localRepeat_ = settings_.value("local_repeat", std::string("off"));
+
+        if (localRepeat_ != "context" && localRepeat_ != "track")
+        {
+            localRepeat_ = "off";
+        }
+
+        dj_->local().setVolume(localVolume_);
+        dj_->local().setShuffle(localShuffle_);
+        dj_->local().setRepeat(localRepeat_);
+
         if (settings_.value("source", std::string("spotify")) == "local")
         {
             setSource(true);
@@ -555,20 +607,48 @@ namespace blitzdj::app
         return authenticated_ || localMode_;
     }
 
+    void App::applyLocalState()
+    {
+        playback_.shuffle = localShuffle_;
+        playback_.repeatMode = localRepeat_;
+        playback_.device.volume = localVolume_;
+        volumeFraction_ = static_cast<float>(localVolume_) / 100.0f;
+    }
+
+    void App::resetPlayback()
+    {
+        ++generation_;
+        playback_ = SpotifyPlayback{};
+        playbackAt_ = Clock::now();
+        hasPlayback_ = false;
+        seeking_ = false;
+        changingVolume_ = false;
+        volumeFraction_ = 0.5f;
+        lastTrackId_.clear();
+        queue_.clear();
+        upNext_.reset();
+        suggestions_.clear();
+        results_.clear();
+        devices_.clear();
+        searched_ = false;
+        searching_ = false;
+        loadingSuggestions_ = false;
+
+        if (localMode_)
+        {
+            applyLocalState();
+        }
+    }
+
     void App::setSource(bool local)
     {
-        if (local && loggingIn_)
+        if (local && (loggingIn_ || manualLogin_))
         {
             cancelLogin();
         }
 
         localMode_ = local;
-        hasPlayback_ = false;
-        lastTrackId_.clear();
-        queue_.clear();
-        suggestions_.clear();
-        results_.clear();
-        devices_.clear();
+        resetPlayback();
         saveSettings();
 
         network_.post([this, local]
@@ -588,6 +668,11 @@ namespace blitzdj::app
                 }
 
                 refreshPlayback();
+
+                if (page_ == Page::Speakers || page_ == Page::AutoDJ)
+                {
+                    setPage(page_);
+                }
             });
         });
     }
@@ -649,15 +734,19 @@ namespace blitzdj::app
             settings_["client_id"] = dj_->getConfig().clientId;
             settings_["search_query"] = dj_->getSearchQuery();
 
-            if (!dj_->isLocal())
-            {
-                settings_["favorite_artists"] = dj_->ai().getFavoriteArtists();
-            }
+            settings_["favorite_artists"] = dj_->ai().getFavoriteArtists();
+            settings_["avoid_explicit"] = dj_->avoidsExplicit();
         }
 
         settings_["source"] = localMode_ ? "local" : "spotify";
         settings_["local_folder"] = std::string(folderBuffer_);
         settings_["crossfade_ms"] = crossfadeSeconds_ * 1000;
+        settings_["eq_bass"] = equalizer_.bassDb;
+        settings_["eq_mid"] = equalizer_.midDb;
+        settings_["eq_treble"] = equalizer_.trebleDb;
+        settings_["local_volume"] = localVolume_;
+        settings_["local_shuffle"] = localShuffle_;
+        settings_["local_repeat"] = localRepeat_;
 
         settings_["announcements"] = announcements_;
         settings_["announcement_frequency"] = announcementFrequency_;
@@ -690,7 +779,8 @@ namespace blitzdj::app
         }
 
         toast_ = message;
-        toastUntil_ = Clock::now() + std::chrono::milliseconds(2600);
+        const int readingMs = 2000 + static_cast<int>(std::min<std::size_t>(message.size(), 200)) * 60;
+        toastUntil_ = Clock::now() + std::chrono::milliseconds(std::clamp(readingMs, 3000, 12000));
     }
 
     void App::command(std::function<bool(BlitzDJ&)> action, const char* success, bool refresh)
@@ -785,12 +875,12 @@ namespace blitzdj::app
                 }
             }
 
-            main_.post([this, success, manual, manualUrl, error]
+            main_.post([this, success, manual, manualUrl, error, cancel]
             {
                 loggingIn_ = false;
                 authenticated_ = success || dj_->isAuthenticated();
 
-                if (manual && !authenticated_)
+                if (manual && !authenticated_ && !cancel->load())
                 {
                     manualLogin_ = true;
                     manualLoginUrl_ = manualUrl;
@@ -799,7 +889,7 @@ namespace blitzdj::app
                     return;
                 }
 
-                loginError_ = error;
+                loginError_ = cancel->load() ? std::string() : error;
 
                 if (authenticated_)
                 {
@@ -849,6 +939,11 @@ namespace blitzdj::app
         {
             loginCancel_->store(true);
         }
+
+        manualLogin_ = false;
+        manualLoginUrl_.clear();
+        loginError_.clear();
+        pasteBuffer_[0] = '\0';
     }
 
     void App::logout()
@@ -862,10 +957,8 @@ namespace blitzdj::app
             main_.post([this]
             {
                 authenticated_ = false;
-                hasPlayback_ = false;
-                queue_.clear();
-                devices_.clear();
-                lastTrackId_.clear();
+                resetPlayback();
+                pendingPartyAutoDJ_ = partyMode_;
             });
         });
     }
@@ -879,16 +972,29 @@ namespace blitzdj::app
 
         pollInFlight_ = true;
         lastPoll_ = Clock::now();
+        const int generation = generation_;
 
-        network_.post([this]
+        network_.post([this, generation]
         {
             auto playback = dj_->getPlayback();
             const bool running = dj_->isRunning();
             const bool stillAuthenticated = dj_->isAuthenticated();
+            std::optional<SpotifyTrack> upNext;
 
-            main_.post([this, playback, running, stillAuthenticated]
+            if (running)
+            {
+                upNext = dj_->isLocal() ? dj_->local().getUpNext() : dj_->getUpNext();
+            }
+
+            main_.post([this, generation, playback, running, stillAuthenticated, upNext]
             {
                 pollInFlight_ = false;
+
+                if (generation != generation_)
+                {
+                    return;
+                }
+
                 autoDJ_ = running;
                 hasPlayback_ = playback.has_value() && !playback->track.id.empty();
 
@@ -898,39 +1004,161 @@ namespace blitzdj::app
 
                     if (!localMode_)
                     {
+                        resetPlayback();
                         return;
                     }
                 }
 
-                if (playback)
+                const bool pickQueued = !localMode_ && upNext_ && !upNext;
+                upNext_ = upNext;
+
+                if (pickQueued)
                 {
-                    playback_ = *playback;
-                    playbackAt_ = Clock::now();
+                    loadQueue();
+                }
 
-                    if (!changingVolume_)
-                    {
-                        volumeFraction_ = static_cast<float>(playback_.device.volume) / 100.0f;
-                    }
+                if (!playback)
+                {
+                    playback_.playing = false;
+                    return;
+                }
 
-                    if (playback_.track.id != lastTrackId_)
-                    {
-                        lastTrackId_ = playback_.track.id;
-                        loadQueue();
-                    }
+                playback_ = *playback;
+                playbackAt_ = Clock::now();
+
+                if (!changingVolume_)
+                {
+                    volumeFraction_ = static_cast<float>(playback_.device.volume) / 100.0f;
+                }
+
+                if (playback_.track.id != lastTrackId_)
+                {
+                    lastTrackId_ = playback_.track.id;
+                    loadQueue();
                 }
             });
         });
     }
 
+    void App::togglePlayback()
+    {
+        const bool pause = playback_.playing;
+        playback_.progressMs = currentProgress();
+        playback_.playing = !pause;
+        playbackAt_ = Clock::now();
+        command([pause](BlitzDJ& dj) { return pause ? dj.pause() : dj.play(); });
+    }
+
+    void App::seekTo(int position)
+    {
+        position = std::clamp(position, 0, std::max(0, playback_.durationMs));
+        playback_.progressMs = position;
+        playbackAt_ = Clock::now();
+        command([position](BlitzDJ& dj) { return dj.seek(position); });
+    }
+
+    void App::changeVolume(int volume)
+    {
+        volume = std::clamp(volume, 0, 100);
+        volumeFraction_ = static_cast<float>(volume) / 100.0f;
+        playback_.device.volume = volume;
+
+        if (localMode_)
+        {
+            localVolume_ = volume;
+            saveSettings();
+        }
+
+        command([volume](BlitzDJ& dj) { return dj.setVolume(volume); }, nullptr, false);
+    }
+
+    void App::handleShortcuts()
+    {
+        const ImGuiIO& io = ImGui::GetIO();
+
+        if (io.WantTextInput || ImGui::IsAnyItemActive() || io.KeyAlt || io.KeySuper || io.KeyShift)
+        {
+            return;
+        }
+
+        if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_F, false))
+        {
+            setPage(Page::Search);
+            return;
+        }
+
+        if (io.NavVisible)
+        {
+            return;
+        }
+
+        const ImGuiID owner = ImGui::GetID("shortcuts");
+
+        for (const ImGuiKey key : {ImGuiKey_Space, ImGuiKey_LeftArrow, ImGuiKey_RightArrow, ImGuiKey_UpArrow, ImGuiKey_DownArrow})
+        {
+            ImGui::SetKeyOwner(key, owner);
+        }
+
+        if (io.KeyCtrl)
+        {
+            if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false))
+            {
+                command([](BlitzDJ& dj) { return dj.previous(); });
+            }
+            else if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, false))
+            {
+                command([](BlitzDJ& dj) { return dj.skip(); });
+            }
+
+            return;
+        }
+
+        if (ImGui::IsKeyPressed(ImGuiKey_Space, false))
+        {
+            togglePlayback();
+        }
+
+        if (hasPlayback_ && playback_.durationMs > 0)
+        {
+            if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false))
+            {
+                seekTo(currentProgress() - 10000);
+            }
+            else if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, false))
+            {
+                seekTo(currentProgress() + 10000);
+            }
+        }
+
+        if (localMode_ || hasPlayback_)
+        {
+            const int volume = static_cast<int>(std::round(volumeFraction_ * 100.0f));
+
+            if (ImGui::IsKeyPressed(ImGuiKey_UpArrow, false))
+            {
+                changeVolume(volume + 5);
+            }
+            else if (ImGui::IsKeyPressed(ImGuiKey_DownArrow, false))
+            {
+                changeVolume(volume - 5);
+            }
+        }
+    }
+
     void App::loadQueue()
     {
-        network_.post([this]
+        const int generation = generation_;
+
+        network_.post([this, generation]
         {
             auto tracks = dj_->getQueue(10);
 
-            main_.post([this, tracks = std::move(tracks)]() mutable
+            main_.post([this, generation, tracks = std::move(tracks)]() mutable
             {
-                queue_ = std::move(tracks);
+                if (generation == generation_)
+                {
+                    queue_ = std::move(tracks);
+                }
             });
         });
     }
@@ -944,15 +1172,19 @@ namespace blitzdj::app
 
         loadingSuggestions_ = true;
         const std::string query = queryBuffer_;
+        const int generation = generation_;
 
-        network_.post([this, query]
+        network_.post([this, query, generation]
         {
             auto tracks = dj_->recommend(query.empty() ? dj_->getSearchQuery() : query, 8);
 
-            main_.post([this, tracks = std::move(tracks)]() mutable
+            main_.post([this, generation, tracks = std::move(tracks)]() mutable
             {
-                loadingSuggestions_ = false;
-                suggestions_ = std::move(tracks);
+                if (generation == generation_)
+                {
+                    loadingSuggestions_ = false;
+                    suggestions_ = std::move(tracks);
+                }
             });
         });
     }
@@ -967,29 +1199,43 @@ namespace blitzdj::app
         }
 
         searching_ = true;
+        const int generation = generation_;
 
-        network_.post([this, query]
+        network_.post([this, query, generation]
         {
             auto tracks = dj_->search(query);
 
-            main_.post([this, tracks = std::move(tracks)]() mutable
+            main_.post([this, generation, tracks = std::move(tracks)]() mutable
             {
-                searching_ = false;
-                searched_ = true;
-                results_ = std::move(tracks);
+                if (generation == generation_)
+                {
+                    searching_ = false;
+                    searched_ = true;
+                    results_ = std::move(tracks);
+                }
             });
         });
     }
 
     void App::loadDevices()
     {
-        network_.post([this]
+        if (localMode_)
+        {
+            return;
+        }
+
+        const int generation = generation_;
+
+        network_.post([this, generation]
         {
             auto devices = dj_->getDevices();
 
-            main_.post([this, devices = std::move(devices)]() mutable
+            main_.post([this, generation, devices = std::move(devices)]() mutable
             {
-                devices_ = std::move(devices);
+                if (generation == generation_)
+                {
+                    devices_ = std::move(devices);
+                }
             });
         });
     }
@@ -1227,10 +1473,12 @@ namespace blitzdj::app
         proximityBusy_ = true;
 
         const auto stopping = stopping_;
+        const auto released = releasedSpeakers_;
 
-        bluetoothQueue_.post([this, stopping]
+        bluetoothQueue_.post([this, stopping, released]
         {
             std::string connectedName;
+            std::string failure;
             bool attempted = false;
             bool success = false;
 
@@ -1257,11 +1505,13 @@ namespace blitzdj::app
                         break;
                     }
 
-                    if (device.paired && device.signalStrength != 0 && device.signalStrength >= PROXIMITY_RSSI)
+                    if (device.paired && device.signalStrength != 0 && device.signalStrength >= PROXIMITY_RSSI &&
+                        std::find(released.begin(), released.end(), device.id) == released.end())
                     {
                         attempted = true;
                         connectedName = device.name.empty() ? device.address : device.name;
                         success = bluetooth_->connectAudioDevice(device.id);
+                        failure = success ? std::string() : bluetooth_->getLastErrorMessage();
                         break;
                     }
                 }
@@ -1272,13 +1522,13 @@ namespace blitzdj::app
                 return;
             }
 
-            main_.post([this, attempted, success, connectedName]
+            main_.post([this, attempted, success, connectedName, failure]
             {
                 proximityBusy_ = false;
 
                 if (attempted)
                 {
-                    showToast(success ? format(tr(Text::ConnectingTo), connectedName) : bluetooth_->getLastErrorMessage());
+                    showToast(success ? format(tr(Text::ConnectingTo), connectedName) : failure);
                     loadSpeakers();
                 }
             });
@@ -1292,9 +1542,57 @@ namespace blitzdj::app
         saveSettings();
     }
 
+    void App::releaseSpeaker(const std::string& id)
+    {
+        claimSpeaker(id);
+        releasedSpeakers_.push_back(id);
+        connectedSpeakers_.erase(std::remove(connectedSpeakers_.begin(), connectedSpeakers_.end(), id), connectedSpeakers_.end());
+
+        if (lostSpeaker_ == id)
+        {
+            lostSpeaker_.clear();
+            resumeAfterReconnect_ = false;
+        }
+    }
+
+    void App::claimSpeaker(const std::string& id)
+    {
+        releasedSpeakers_.erase(std::remove(releasedSpeakers_.begin(), releasedSpeakers_.end(), id), releasedSpeakers_.end());
+    }
+
+    void App::restorePartyAutoDJ()
+    {
+        if (!pendingPartyAutoDJ_)
+        {
+            return;
+        }
+
+        if (localMode_ ? (!localScanned_ || scanningLocal_ || localCount_ == 0) : !authenticated_)
+        {
+            return;
+        }
+
+        pendingPartyAutoDJ_ = false;
+
+        if (!localMode_)
+        {
+            setAutoDJ(true);
+            return;
+        }
+
+        autoDJ_ = true;
+        applyQuery(queryBuffer_);
+        network_.post([this]
+        {
+            dj_->setAutoDJ(true);
+            dj_->local().setAutoDJ(true);
+        });
+    }
+
     void App::setAutoDJ(bool enabled)
     {
         autoDJ_ = enabled;
+        pendingPartyAutoDJ_ = false;
 
         if (enabled)
         {
@@ -1314,6 +1612,7 @@ namespace blitzdj::app
     void App::setPartyMode(bool enabled)
     {
         partyMode_ = enabled;
+        pendingPartyAutoDJ_ = false;
         lostSpeaker_.clear();
         resumeAfterReconnect_ = false;
         connectedSpeakers_.clear();
@@ -1371,6 +1670,7 @@ namespace blitzdj::app
                 refreshPlayback();
             }
 
+            restorePartyAutoDJ();
             checkSpeakers();
         }
 
@@ -1412,6 +1712,7 @@ namespace blitzdj::app
                 break;
 
             case Page::Search:
+                focusSearch_ = true;
                 break;
 
             case Page::Speakers:
@@ -1547,16 +1848,20 @@ namespace blitzdj::app
         const float unit = ImGui::GetFontSize();
         const float width = std::min(size.x - unit * 4.0f, unit * 24.0f);
         const float x = (size.x - width) * 0.5f;
+        const bool compact = manualLogin_;
 
-        ImGui::SetCursorPos(ImVec2(x, std::max(unit * 2.0f, size.y * 0.22f)));
+        ImGui::SetCursorPos(ImVec2(x, compact ? unit : std::max(unit * 2.0f, size.y * 0.22f)));
         ImGui::BeginGroup();
 
-        const float logo = unit * 6.0f;
-        const ImVec2 logoPosition(x + (width - logo) * 0.5f, ImGui::GetCursorScreenPos().y);
-        auto* list = ImGui::GetWindowDrawList();
-        list->AddRectFilled(logoPosition, ImVec2(logoPosition.x + logo, logoPosition.y + logo), color(ACCENT), logo * 0.24f);
-        drawIcon(list, Icon::Bolt, ImVec2(logoPosition.x + logo * 0.5f, logoPosition.y + logo * 0.5f), logo * 0.62f, color(ON_ACCENT));
-        ImGui::Dummy(ImVec2(width, logo + unit * 1.2f));
+        if (!compact)
+        {
+            const float logo = unit * 6.0f;
+            const ImVec2 logoPosition(x + (width - logo) * 0.5f, ImGui::GetCursorScreenPos().y);
+            auto* list = ImGui::GetWindowDrawList();
+            list->AddRectFilled(logoPosition, ImVec2(logoPosition.x + logo, logoPosition.y + logo), color(ACCENT), logo * 0.24f);
+            drawIcon(list, Icon::Bolt, ImVec2(logoPosition.x + logo * 0.5f, logoPosition.y + logo * 0.5f), logo * 0.62f, color(ON_ACCENT));
+            ImGui::Dummy(ImVec2(width, logo + unit * 1.2f));
+        }
 
         ImGui::PushFont(fonts_.display);
         const float titleWidth = ImGui::CalcTextSize("BlitzDJ").x;
@@ -1567,7 +1872,7 @@ namespace blitzdj::app
         const float taglineWidth = std::min(width, ImGui::CalcTextSize(tr(Text::Tagline)).x);
         ImGui::SetCursorPosX(x + (width - taglineWidth) * 0.5f);
         wrappedText(tr(Text::Tagline), TEXT_SECONDARY, taglineWidth);
-        ImGui::Dummy(ImVec2(0, unit * 2.0f));
+        ImGui::Dummy(ImVec2(0, compact ? unit * 0.6f : unit * 2.0f));
 
         ImGui::SetCursorPosX(x);
 
@@ -1643,21 +1948,26 @@ namespace blitzdj::app
             {
                 openUrl(manualLoginUrl_);
             }
+
+            ImGui::Dummy(ImVec2(0, unit * 0.3f));
+            ImGui::SetCursorPosX(x);
+
+            if (pillButton(tr(Text::Cancel), false, width, unit * 2.8f))
+            {
+                cancelLogin();
+            }
         }
         else if (pillButton(tr(Text::ConnectSpotify), true, width, unit * 3.2f))
         {
             startLogin();
         }
 
-        if (!manualLogin_)
-        {
-            ImGui::Dummy(ImVec2(0, unit * 0.4f));
-            ImGui::SetCursorPosX(x);
+        ImGui::Dummy(ImVec2(0, unit * 0.4f));
+        ImGui::SetCursorPosX(x);
 
-            if (pillButton(tr(Text::UseLocalMusic), false, width, unit * 3.0f))
-            {
-                setSource(true);
-            }
+        if (pillButton(tr(Text::UseLocalMusic), false, width, unit * 3.0f))
+        {
+            setSource(true);
         }
 
         if (!loginError_.empty() && !loggingIn_)
@@ -1726,7 +2036,7 @@ namespace blitzdj::app
         ImGui::Dummy(ImVec2(0, unit * 1.0f));
 
         const float available = ImGui::GetContentRegionAvail().y;
-        const float artSize = std::clamp(std::min(width, available * 0.5f), unit * 10.0f, width);
+        const float artSize = std::clamp(std::min(width, available * 0.43f), unit * 10.0f, width);
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (width - artSize) * 0.5f);
 
         {
@@ -1765,16 +2075,36 @@ namespace blitzdj::app
 
         ImGui::EndGroup();
 
-        if (hasPlayback_)
+        const std::string artist = hasPlayback_ ? primaryArtist(track) : std::string();
+        const std::string artistKey = normalizeArtist(artist);
+
+        if (!artistKey.empty())
         {
+            const auto favorites = dj_->ai().getFavoriteArtists();
+            const bool favorite = std::find(favorites.begin(), favorites.end(), artistKey) != favorites.end();
+
             ImGui::SameLine(ImGui::GetCursorStartPos().x + width - heartSize);
 
-            if (iconButton("favorite", Icon::Heart, heartSize, TEXT_SECONDARY, 0.5f))
+            const bool pressed = iconButton("favorite", Icon::Heart, heartSize, favorite ? ACCENT : TEXT_SECONDARY, 0.5f);
+
+            if (ImGui::IsItemHovered())
             {
-                const std::string artist = track.artist.substr(0, track.artist.find(','));
-                dj_->ai().addFavoriteArtist(artist);
+                ImGui::SetTooltip("%s", tr(favorite ? Text::FavoriteRemoveHint : Text::FavoriteAddHint));
+            }
+
+            if (pressed)
+            {
+                if (favorite)
+                {
+                    dj_->removeFavoriteArtist(artist);
+                }
+                else
+                {
+                    dj_->addFavoriteArtist(artist);
+                }
+
                 saveSettings();
-                showToast(format(tr(Text::FavoriteAdded), artist));
+                showToast(format(tr(favorite ? Text::FavoriteRemoved : Text::FavoriteAdded), artist));
             }
         }
 
@@ -1790,10 +2120,7 @@ namespace blitzdj::app
 
         if (seekBar("seek", seekFraction_, width, accent, seeking_) && duration > 0)
         {
-            const int position = static_cast<int>(seekFraction_ * static_cast<float>(duration));
-            playback_.progressMs = position;
-            playbackAt_ = Clock::now();
-            command([position](BlitzDJ& dj) { return dj.seek(position); });
+            seekTo(static_cast<int>(seekFraction_ * static_cast<float>(duration)));
         }
 
         ImGui::PushFont(fonts_.small);
@@ -1818,6 +2145,13 @@ namespace blitzdj::app
         {
             const bool enabled = !playback_.shuffle;
             playback_.shuffle = enabled;
+
+            if (localMode_)
+            {
+                localShuffle_ = enabled;
+                saveSettings();
+            }
+
             command([enabled](BlitzDJ& dj) { return dj.setShuffle(enabled); });
         }
 
@@ -1834,11 +2168,7 @@ namespace blitzdj::app
 
         if (circleButton("playpause", playback_.playing ? Icon::Pause : Icon::Play, large, ACCENT, ON_ACCENT))
         {
-            const bool pause = playback_.playing;
-            playback_.playing = !pause;
-            playback_.progressMs = progress;
-            playbackAt_ = Clock::now();
-            command([pause](BlitzDJ& dj) { return pause ? dj.pause() : dj.play(); });
+            togglePlayback();
         }
 
         ImGui::SetCursorPos(ImVec2(centerX + large * 0.5f + unit * 1.2f, rowY + (large - medium) * 0.5f));
@@ -1856,6 +2186,13 @@ namespace blitzdj::app
         {
             const std::string next = playback_.repeatMode == "off" ? "context" : (playback_.repeatMode == "context" ? "track" : "off");
             playback_.repeatMode = next;
+
+            if (localMode_)
+            {
+                localRepeat_ = next;
+                saveSettings();
+            }
+
             command([next](BlitzDJ& dj) { return dj.setRepeat(next); });
         }
 
@@ -1872,8 +2209,7 @@ namespace blitzdj::app
 
             if (seekBar("volume", volumeFraction_, sliderWidth, TEXT_PRIMARY, changingVolume_))
             {
-                const int volume = static_cast<int>(std::round(volumeFraction_ * 100.0f));
-                command([volume](BlitzDJ& dj) { return dj.setVolume(volume); }, nullptr, false);
+                changeVolume(static_cast<int>(std::round(volumeFraction_ * 100.0f)));
             }
 
             ImGui::SameLine(0, unit * 0.6f);
@@ -1902,6 +2238,14 @@ namespace blitzdj::app
             ImGui::PopFont();
             ImGui::PushFont(fonts_.small);
             text(autoDJ_ ? format(tr(Text::AutoDJOn), dj_->getSearchQuery()) : tr(Text::AutoDJOff), TEXT_SECONDARY, cardInner - toggleWidth - unit);
+
+            if (autoDJ_ && upNext_ && !upNext_->name.empty() && upNext_->id != playback_.track.id &&
+                std::none_of(queue_.begin(), queue_.end(), [this](const SpotifyTrack& queued) { return queued.id == upNext_->id; }))
+            {
+                const std::string pick = upNext_->artist.empty() ? upNext_->name : upNext_->name + "  •  " + upNext_->artist;
+                text(format(tr(Text::NextPick), pick), ACCENT, cardInner - toggleWidth - unit);
+            }
+
             ImGui::PopFont();
             ImGui::EndGroup();
 
@@ -1931,6 +2275,10 @@ namespace blitzdj::app
             drawTrackList(queue_, "queue", false, true);
         }
 
+        ImGui::Dummy(ImVec2(0, unit * 0.8f));
+        ImGui::PushFont(fonts_.small);
+        wrappedText(tr(Text::ShortcutsHint), TEXT_SECONDARY, width);
+        ImGui::PopFont();
         ImGui::Dummy(ImVec2(0, unit));
     }
 
@@ -1998,6 +2346,21 @@ namespace blitzdj::app
                     applyQuery(moods[i]);
                     loadSuggestions();
                 }
+            }
+
+            ImGui::Dummy(ImVec2(0, unit * 0.4f));
+
+            const bool avoidExplicit = dj_->avoidsExplicit();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(TEXT_PRIMARY, "%s", tr(Text::AvoidExplicit));
+            ImGui::SameLine(lineEnd - ImGui::GetFrameHeight() * 1.8f);
+
+            if (toggle("explicit_toggle", avoidExplicit))
+            {
+                dj_->setAvoidExplicit(!avoidExplicit);
+                upNext_.reset();
+                saveSettings();
+                loadSuggestions();
             }
 
             ImGui::Dummy(ImVec2(0, unit * 0.4f));
@@ -2160,9 +2523,10 @@ namespace blitzdj::app
 
         const ImVec2 position = ImGui::GetCursorScreenPos();
 
-        if (ImGui::IsWindowAppearing())
+        if (focusSearch_)
         {
             ImGui::SetKeyboardFocusHere();
+            focusSearch_ = false;
         }
 
         if (ImGui::InputTextWithHint("##search", tr(Text::SearchHint), searchBuffer_, sizeof(searchBuffer_), ImGuiInputTextFlags_EnterReturnsTrue))
@@ -2183,7 +2547,8 @@ namespace blitzdj::app
         }
         else if (results_.empty())
         {
-            wrappedText(searched_ ? tr(Text::NoResults) : tr(Text::SearchEmpty), TEXT_SECONDARY, width);
+            const Text empty = localMode_ ? Text::LocalSearchEmpty : Text::SearchEmpty;
+            wrappedText(tr(searched_ ? Text::NoResults : empty), TEXT_SECONDARY, width);
         }
         else
         {
@@ -2265,12 +2630,7 @@ namespace blitzdj::app
             const std::string label = crossfadeSeconds_ > 0 ? formatNumber(tr(Text::Crossfade), crossfadeSeconds_) : std::string(tr(Text::CrossfadeOff));
             ImGui::TextColored(TEXT_PRIMARY, "%s", label.c_str());
             ImGui::SetNextItemWidth(inner);
-            ImGui::PushStyleColor(ImGuiCol_FrameBg, SURFACE_HIGH);
-            ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, SURFACE_HIGH);
-            ImGui::PushStyleColor(ImGuiCol_FrameBgActive, SURFACE_HIGH);
-            ImGui::PushStyleColor(ImGuiCol_SliderGrab, ACCENT);
-            ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ACCENT);
-            ImGui::PushStyleColor(ImGuiCol_Text, TEXT_PRIMARY);
+            pushSliderStyle();
 
             if (ImGui::SliderInt("##crossfade", &crossfadeSeconds_, 0, 12, ""))
             {
@@ -2278,7 +2638,54 @@ namespace blitzdj::app
             }
 
             const bool changed = ImGui::IsItemDeactivatedAfterEdit();
-            ImGui::PopStyleColor(6);
+            popSliderStyle();
+
+            if (changed)
+            {
+                saveSettings();
+            }
+
+            drawEqualizer(inner);
+        }
+
+        endCard();
+    }
+
+    void App::drawEqualizer(float width)
+    {
+        const float unit = ImGui::GetFontSize();
+
+        ImGui::Dummy(ImVec2(0, unit * 0.4f));
+        ImGui::PushFont(fonts_.title);
+        ImGui::TextColored(TEXT_PRIMARY, "%s", tr(Text::EqualizerTitle));
+        ImGui::PopFont();
+
+        const struct
+        {
+            const char* id;
+            Text label;
+            float* value;
+        } bands[] = {
+            {"##bass", Text::EqualizerBass, &equalizer_.bassDb},
+            {"##mid", Text::EqualizerMid, &equalizer_.midDb},
+            {"##treble", Text::EqualizerTreble, &equalizer_.trebleDb}
+        };
+
+        for (const auto& band : bands)
+        {
+            int decibels = static_cast<int>(std::round(*band.value));
+            ImGui::TextColored(TEXT_PRIMARY, "%s", formatNumber(tr(band.label), decibels).c_str());
+            ImGui::SetNextItemWidth(width);
+            pushSliderStyle();
+
+            if (ImGui::SliderInt(band.id, &decibels, -12, 12, ""))
+            {
+                *band.value = static_cast<float>(decibels);
+                dj_->local().setEqualizer(equalizer_);
+            }
+
+            const bool changed = ImGui::IsItemDeactivatedAfterEdit();
+            popSliderStyle();
 
             if (changed)
             {
@@ -2286,7 +2693,14 @@ namespace blitzdj::app
             }
         }
 
-        endCard();
+        ImGui::Dummy(ImVec2(0, unit * 0.2f));
+
+        if (pillButton(tr(Text::EqualizerReset), false, width, unit * 2.4f))
+        {
+            equalizer_ = Equalizer{};
+            dj_->local().setEqualizer(equalizer_);
+            saveSettings();
+        }
     }
 
     void App::drawSpeakers(float width)
@@ -2423,11 +2837,7 @@ namespace blitzdj::app
 
             if (iconButton("refresh_speakers", Icon::Refresh, unit * 2.4f, TEXT_SECONDARY, 0.55f))
             {
-                const auto bluetooth = bluetooth_.get();
-                bluetoothQueue_.post([bluetooth]
-                {
-                    bluetooth->startScan();
-                });
+                startScan();
                 loadSpeakers();
             }
 
@@ -2452,13 +2862,23 @@ namespace blitzdj::app
                 {
                     const auto bluetooth = bluetooth_.get();
 
+                    if (!connected)
+                    {
+                        claimSpeaker(id);
+                    }
+
                     bluetoothQueue_.post([this, bluetooth, id, connected]
                     {
                         const bool ok = connected ? bluetooth->disconnectAudioDevice(id) : bluetooth->connectAudioDevice(id);
                         const std::string error = ok ? std::string() : bluetooth->getLastErrorMessage();
 
-                        main_.post([this, error]
+                        main_.post([this, error, ok, id, connected]
                         {
+                            if (ok && connected)
+                            {
+                                releaseSpeaker(id);
+                            }
+
                             showToast(error);
                             loadSpeakers();
                         });
@@ -2532,6 +2952,7 @@ namespace blitzdj::app
                 {
                     showToast(format(tr(Text::ConnectingTo), name));
                     scanUntil_ = Clock::now();
+                    claimSpeaker(id);
 
                     const auto bluetooth = bluetooth_.get();
 
@@ -2637,57 +3058,60 @@ namespace blitzdj::app
             }
         }
 
-        ImGui::Dummy(ImVec2(0, unit * 0.8f));
-        ImGui::PushFont(fonts_.title);
-        ImGui::TextColored(TEXT_PRIMARY, "%s", tr(Text::SpotifyConnect));
-        ImGui::PopFont();
-        ImGui::SameLine(ImGui::GetCursorStartPos().x + width - unit * 2.4f);
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() - unit * 0.4f);
-
-        if (iconButton("refresh_devices", Icon::Refresh, unit * 2.4f, TEXT_SECONDARY, 0.55f))
+        if (!localMode_)
         {
-            loadDevices();
-        }
+            ImGui::Dummy(ImVec2(0, unit * 0.8f));
+            ImGui::PushFont(fonts_.title);
+            ImGui::TextColored(TEXT_PRIMARY, "%s", tr(Text::SpotifyConnect));
+            ImGui::PopFont();
+            ImGui::SameLine(ImGui::GetCursorStartPos().x + width - unit * 2.4f);
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() - unit * 0.4f);
 
-        if (devices_.empty())
-        {
-            wrappedText(tr(Text::NoDevices), TEXT_SECONDARY, width);
-        }
-
-        for (const auto& device : devices_)
-        {
-            std::string subtitle = device.type;
-
-            if (device.active)
+            if (iconButton("refresh_devices", Icon::Refresh, unit * 2.4f, TEXT_SECONDARY, 0.55f))
             {
-                subtitle += "  •  ";
-                subtitle += tr(Text::Active);
-            }
-
-            subtitle += "  •  " + std::to_string(device.volume) + "%";
-
-            const std::string id = device.id;
-
-            if (deviceRow(("device_" + id).c_str(), deviceIcon(device.type), device.name, subtitle, device.active,
-                    device.active || id.empty() ? nullptr : tr(Text::PlayHere)))
-            {
-                command([id](BlitzDJ& dj) { return dj.spotify().transferPlayback(id, true); });
                 loadDevices();
             }
-        }
 
-        ImGui::Dummy(ImVec2(0, unit * 1.2f));
+            if (devices_.empty())
+            {
+                wrappedText(tr(Text::NoDevices), TEXT_SECONDARY, width);
+            }
 
-        if (pillButton(tr(Text::OpenSpotify), false, width, unit * 2.8f))
-        {
-            openUrl("https://open.spotify.com");
-        }
+            for (const auto& device : devices_)
+            {
+                std::string subtitle = device.type;
 
-        ImGui::Dummy(ImVec2(0, unit * 0.4f));
+                if (device.active)
+                {
+                    subtitle += "  •  ";
+                    subtitle += tr(Text::Active);
+                }
 
-        if (pillButton(tr(Text::Logout), false, width, unit * 2.8f))
-        {
-            logout();
+                subtitle += "  •  " + std::to_string(device.volume) + "%";
+
+                const std::string id = device.id;
+
+                if (deviceRow(("device_" + id).c_str(), deviceIcon(device.type), device.name, subtitle, device.active,
+                        device.active || id.empty() ? nullptr : tr(Text::PlayHere)))
+                {
+                    command([id](BlitzDJ& dj) { return dj.spotify().transferPlayback(id, true); });
+                    loadDevices();
+                }
+            }
+
+            ImGui::Dummy(ImVec2(0, unit * 1.2f));
+
+            if (pillButton(tr(Text::OpenSpotify), false, width, unit * 2.8f))
+            {
+                openUrl("https://open.spotify.com");
+            }
+
+            ImGui::Dummy(ImVec2(0, unit * 0.4f));
+
+            if (pillButton(tr(Text::Logout), false, width, unit * 2.8f))
+            {
+                logout();
+            }
         }
 
         ImGui::Dummy(ImVec2(0, unit));
@@ -2737,11 +3161,7 @@ namespace blitzdj::app
 
         if (iconButton("mini_play", playback_.playing ? Icon::Pause : Icon::Play, buttonSize, TEXT_PRIMARY, 0.55f))
         {
-            const bool pause = playback_.playing;
-            playback_.progressMs = currentProgress();
-            playback_.playing = !pause;
-            playbackAt_ = Clock::now();
-            command([pause](BlitzDJ& dj) { return pause ? dj.pause() : dj.play(); });
+            togglePlayback();
         }
 
         ImGui::SameLine(0, 0);
@@ -2839,13 +3259,14 @@ namespace blitzdj::app
 
         auto* list = ImGui::GetForegroundDrawList();
         const float maxWidth = std::min(display.x - unit * 2.0f, unit * 28.0f);
-        const std::string message = fitText(toast_, maxWidth - unit * 2.0f);
-        const ImVec2 size = ImGui::CalcTextSize(message.c_str());
+        const float wrap = maxWidth - unit * 2.0f;
+        const ImVec2 size = ImGui::CalcTextSize(toast_.c_str(), nullptr, false, wrap);
         const ImVec2 box(size.x + unit * 2.0f, size.y + unit * 1.4f);
-        const ImVec2 position((display.x - box.x) * 0.5f, display.y - unit * 10.0f - box.y);
+        const ImVec2 position((display.x - box.x) * 0.5f, std::max(unit, display.y - unit * 10.0f - box.y));
+        const float rounding = std::min(box.y * 0.5f, unit * 1.4f);
 
-        list->AddRectFilled(position, ImVec2(position.x + box.x, position.y + box.y), color(ImVec4(0.2f, 0.21f, 0.26f, 1.0f), alpha), box.y * 0.5f);
-        list->AddText(ImVec2(position.x + unit, position.y + unit * 0.7f), color(TEXT_PRIMARY, alpha), message.c_str());
+        list->AddRectFilled(position, ImVec2(position.x + box.x, position.y + box.y), color(ImVec4(0.2f, 0.21f, 0.26f, 1.0f), alpha), rounding);
+        list->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(position.x + unit, position.y + unit * 0.7f), color(TEXT_PRIMARY, alpha), toast_.c_str(), nullptr, wrap);
     }
 
     void App::draw()
@@ -2873,6 +3294,8 @@ namespace blitzdj::app
             return;
         }
 
+        handleShortcuts();
+
         const float unit = ImGui::GetFontSize();
         const float navHeight = unit * 4.2f;
         const bool showMini = page_ != Page::Player && hasPlayback_;
@@ -2886,7 +3309,8 @@ namespace blitzdj::app
         ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, unit * 0.5f);
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
 
-        ImGui::BeginChild("page", ImVec2(display.x, display.y - navHeight - miniHeight), ImGuiChildFlags_AlwaysUseWindowPadding);
+        const char* const pageIds[] = {"page_player", "page_autodj", "page_search", "page_speakers"};
+        ImGui::BeginChild(pageIds[static_cast<int>(page_)], ImVec2(display.x, display.y - navHeight - miniHeight), ImGuiChildFlags_AlwaysUseWindowPadding);
         ImGui::PopStyleVar(2);
 
         switch (page_)

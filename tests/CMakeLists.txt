@@ -7,6 +7,10 @@ if(WIN32)
     target_compile_definitions(BlitzDJTests PRIVATE NOMINMAX)
 endif()
 
+if(MSVC)
+    target_sources(BlitzDJTests PRIVATE "${BLITZDJ_SOURCE_DIR}/Utf8.manifest")
+endif()
+
 blitzdj_copy_voice_runtime(BlitzDJTests)
 
 add_test(NAME BlitzDJTests COMMAND BlitzDJTests)

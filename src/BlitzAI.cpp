@@ -579,7 +579,9 @@ namespace blitzdj
             {"songs", weightsToJson(songAffinity_)},
             {"periods", periods},
             {"transitions", transitions},
-            {"observations", observations}
+            {"observations", observations},
+            {"favorite_artists", favoriteArtists_},
+            {"favorite_tracks", favoriteTracks_}
         };
     }
 
@@ -638,6 +640,34 @@ namespace blitzdj
                 if (!weights.empty() && transitions_.size() < PROFILE_LIMIT)
                 {
                     transitions_[artist] = std::move(weights);
+                }
+            }
+        }
+
+        const auto favoriteArtists = section("favorite_artists");
+
+        if (favoriteArtists.is_array())
+        {
+            for (const auto& artist : favoriteArtists)
+            {
+                const auto name = artist.is_string() ? normalize(artist.get<std::string>()) : std::string();
+
+                if (!name.empty())
+                {
+                    favoriteArtists_.insert(name);
+                }
+            }
+        }
+
+        const auto favoriteTracks = section("favorite_tracks");
+
+        if (favoriteTracks.is_array())
+        {
+            for (const auto& track : favoriteTracks)
+            {
+                if (track.is_string() && !track.get<std::string>().empty())
+                {
+                    favoriteTracks_.insert(track.get<std::string>());
                 }
             }
         }

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <system_error>
 
@@ -17,6 +18,9 @@ namespace blitzdj
         namespace fs = std::filesystem;
 
         constexpr std::size_t MAX_TEXT_FRAME = 4096;
+        constexpr std::size_t MAX_OGG_PROBE = 64 * 1024;
+        constexpr std::size_t MAX_OGG_PACKET = 16 * 1024 * 1024;
+        constexpr std::size_t MAX_OGG_SCAN = MAX_OGG_PACKET + 1024 * 1024;
         constexpr const char* URI_PREFIX = "file://";
 
         struct Tags
@@ -26,16 +30,6 @@ namespace blitzdj
             std::string album;
             int durationMs = 0;
         };
-
-        std::string lower(std::string value)
-        {
-            std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c)
-            {
-                return static_cast<char>(std::tolower(c));
-            });
-
-            return value;
-        }
 
         std::string trim(const std::string& value)
         {
@@ -95,6 +89,154 @@ namespace blitzdj
             }
         }
 
+        std::uint32_t foldCodePoint(std::uint32_t code)
+        {
+            if (code >= 0xC0 && code <= 0xDE && code != 0xD7)
+            {
+                return code + 0x20;
+            }
+
+            if (code == 0x130)
+            {
+                return 'i';
+            }
+
+            if (code == 0x178)
+            {
+                return 0xFF;
+            }
+
+            if (code == 0x17F)
+            {
+                return 's';
+            }
+
+            const bool evenUpper = (code >= 0x100 && code <= 0x137) || (code >= 0x14A && code <= 0x177);
+            const bool oddUpper = (code >= 0x139 && code <= 0x148) || (code >= 0x179 && code <= 0x17E);
+
+            if ((evenUpper && code % 2 == 0) || (oddUpper && code % 2 != 0))
+            {
+                return code + 1;
+            }
+
+            return code;
+        }
+
+        std::string lower(const std::string& value)
+        {
+            std::string output;
+            output.reserve(value.size());
+
+            for (std::size_t i = 0; i < value.size(); ++i)
+            {
+                const auto first = static_cast<unsigned char>(value[i]);
+                const auto second = i + 1 < value.size() ? static_cast<unsigned char>(value[i + 1]) : 0;
+
+                if (first >= 0xC3 && first <= 0xC5 && (second & 0xC0) == 0x80)
+                {
+                    appendUtf8(output, foldCodePoint(((first & 0x1F) << 6) | (second & 0x3F)));
+                    ++i;
+                }
+                else if (first >= 'A' && first <= 'Z')
+                {
+                    output.push_back(static_cast<char>(first - 'A' + 'a'));
+                }
+                else
+                {
+                    output.push_back(value[i]);
+                }
+            }
+
+            return output;
+        }
+
+        bool isValidUtf8(const std::string& value)
+        {
+            std::size_t position = 0;
+
+            while (position < value.size())
+            {
+                const auto first = static_cast<unsigned char>(value[position]);
+                std::size_t length = 1;
+                std::uint32_t code = first;
+                std::uint32_t minimum = 0;
+
+                if ((first & 0xE0) == 0xC0)
+                {
+                    length = 2;
+                    code = first & 0x1F;
+                    minimum = 0x80;
+                }
+                else if ((first & 0xF0) == 0xE0)
+                {
+                    length = 3;
+                    code = first & 0x0F;
+                    minimum = 0x800;
+                }
+                else if ((first & 0xF8) == 0xF0)
+                {
+                    length = 4;
+                    code = first & 0x07;
+                    minimum = 0x10000;
+                }
+                else if (first >= 0x80)
+                {
+                    return false;
+                }
+
+                if (position + length > value.size())
+                {
+                    return false;
+                }
+
+                for (std::size_t i = 1; i < length; ++i)
+                {
+                    const auto next = static_cast<unsigned char>(value[position + i]);
+
+                    if ((next & 0xC0) != 0x80)
+                    {
+                        return false;
+                    }
+
+                    code = (code << 6) | (next & 0x3F);
+                }
+
+                if (code < minimum || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF))
+                {
+                    return false;
+                }
+
+                position += length;
+            }
+
+            return true;
+        }
+
+        std::string toValidUtf8(const std::string& value)
+        {
+            if (isValidUtf8(value))
+            {
+                return value;
+            }
+
+            static constexpr std::array<std::uint16_t, 32> windows1252 = {
+                0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+                0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+                0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+                0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178
+            };
+
+            std::string output;
+            output.reserve(value.size() * 2);
+
+            for (unsigned char c : value)
+            {
+                appendUtf8(output, c >= 0x80 && c <= 0x9F ? windows1252[c - 0x80] : c);
+            }
+
+            return output;
+        }
+
         std::string latin1ToUtf8(const std::string& value)
         {
             std::string output;
@@ -129,6 +271,11 @@ namespace blitzdj
                         unit = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
                         i += 2;
                     }
+                }
+
+                if (unit >= 0xD800 && unit <= 0xDFFF)
+                {
+                    unit = 0xFFFD;
                 }
 
                 appendUtf8(output, unit);
@@ -279,7 +426,7 @@ namespace blitzdj
 
                     while (start <= value.size())
                     {
-                        auto end = value.find('/', start);
+                        auto end = value.find(" / ", start);
 
                         if (end == std::string::npos)
                         {
@@ -293,7 +440,7 @@ namespace blitzdj
                             tags.artists.push_back(name);
                         }
 
-                        start = end + 1;
+                        start = end + 3;
                     }
                 }
             }
@@ -592,21 +739,130 @@ namespace blitzdj
             return true;
         }
 
-        void readOgg(std::ifstream& file, Tags& tags)
+        struct OggStream
         {
-            std::string data(128 * 1024, '\0');
-            file.seekg(0);
-            file.read(&data[0], static_cast<std::streamsize>(data.size()));
-            data.resize(static_cast<std::size_t>(file.gcount()));
-            file.clear();
+            std::string packet;
+            int packets = 0;
+        };
 
+        bool parseOggComments(const std::string& packet, Tags& tags)
+        {
             for (const auto& marker : {std::string("\x03vorbis", 7), std::string("OpusTags")})
             {
-                const auto found = data.find(marker);
-
-                if (found != std::string::npos)
+                if (packet.compare(0, marker.size(), marker) == 0)
                 {
-                    parseVorbisComments(data.substr(found + marker.size()), tags);
+                    parseVorbisComments(packet.substr(marker.size()), tags);
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        void readOgg(std::ifstream& file, Tags& tags)
+        {
+            std::string probe(MAX_OGG_PROBE, '\0');
+            file.seekg(0);
+            file.read(&probe[0], static_cast<std::streamsize>(probe.size()));
+            probe.resize(static_cast<std::size_t>(file.gcount()));
+            file.clear();
+
+            const auto first = probe.find("OggS");
+
+            if (first == std::string::npos)
+            {
+                return;
+            }
+
+            file.seekg(static_cast<std::streamoff>(first));
+
+            std::map<std::uint32_t, OggStream> streams;
+            std::size_t scanned = 0;
+
+            while (file && scanned < MAX_OGG_SCAN)
+            {
+                unsigned char header[27] = {};
+
+                if (!file.read(reinterpret_cast<char*>(header), 27) ||
+                    std::string(reinterpret_cast<char*>(header), 4) != "OggS")
+                {
+                    break;
+                }
+
+                unsigned char lacing[255] = {};
+                const std::size_t segments = header[26];
+
+                if (!file.read(reinterpret_cast<char*>(lacing), static_cast<std::streamsize>(segments)))
+                {
+                    break;
+                }
+
+                std::size_t length = 0;
+
+                for (std::size_t i = 0; i < segments; ++i)
+                {
+                    length += lacing[i];
+                }
+
+                std::string body(length, '\0');
+                file.read(&body[0], static_cast<std::streamsize>(length));
+                body.resize(static_cast<std::size_t>(file.gcount()));
+                scanned += 27 + segments + length;
+
+                auto& stream = streams[littleEndian32(header + 14)];
+
+                if ((header[5] & 0x01) == 0)
+                {
+                    stream.packet.clear();
+                }
+
+                std::size_t offset = 0;
+
+                for (std::size_t i = 0; i < segments; ++i)
+                {
+                    const auto size = std::min<std::size_t>(lacing[i], body.size() - offset);
+                    stream.packet.append(body, offset, size);
+                    offset += size;
+
+                    if (size < lacing[i])
+                    {
+                        break;
+                    }
+
+                    if (stream.packet.size() >= MAX_OGG_PACKET && parseOggComments(stream.packet, tags))
+                    {
+                        return;
+                    }
+
+                    if (lacing[i] < 255)
+                    {
+                        if (parseOggComments(stream.packet, tags))
+                        {
+                            return;
+                        }
+
+                        stream.packet.clear();
+                        ++stream.packets;
+                    }
+                }
+
+                const bool headersPassed = std::all_of(streams.begin(), streams.end(), [](const auto& entry)
+                {
+                    return entry.second.packets >= 2;
+                });
+
+                if (headersPassed)
+                {
+                    break;
+                }
+            }
+
+            file.clear();
+
+            for (const auto& entry : streams)
+            {
+                if (parseOggComments(entry.second.packet, tags))
+                {
                     return;
                 }
             }
@@ -717,6 +973,15 @@ namespace blitzdj
                 return value;
             }
 
+            const auto mark = value.find_first_not_of(' ', position);
+            const bool punctuated = mark != std::string::npos && std::string(".-_)").find(value[mark]) != std::string::npos;
+            const bool padded = position > 1 && value[0] == '0';
+
+            if (!punctuated && !padded)
+            {
+                return value;
+            }
+
             const auto rest = value.find_first_not_of(" .-_)", position);
 
             if (rest == std::string::npos || rest == position)
@@ -795,12 +1060,12 @@ namespace blitzdj
 
         track.id = id;
         track.uri = localTrackUri(path);
-        track.name = trim(title);
-        track.album = trim(album);
+        track.name = toValidUtf8(trim(title));
+        track.album = toValidUtf8(trim(album));
         track.durationMs = std::max(0, durationMs);
 
         std::size_t start = 0;
-        const auto names = trim(artist);
+        const auto names = toValidUtf8(trim(artist));
 
         while (!names.empty() && start <= names.size())
         {
@@ -825,7 +1090,7 @@ namespace blitzdj
 
         if (track.name.empty())
         {
-            track.name = stripTrackNumber(fromPath(toPath(path).stem()));
+            track.name = toValidUtf8(stripTrackNumber(fromPath(toPath(path).stem())));
         }
 
         return track;
@@ -865,12 +1130,12 @@ namespace blitzdj
 
         if (tags.title.empty() || tags.artists.empty())
         {
-            const auto stem = fromPath(filePath.stem());
+            const auto stem = stripTrackNumber(fromPath(filePath.stem()));
             const auto separator = stem.find(" - ");
 
             if (separator != std::string::npos)
             {
-                const auto left = stripTrackNumber(trim(stem.substr(0, separator)));
+                const auto left = trim(stem.substr(0, separator));
                 const auto right = trim(stem.substr(separator + 3));
                 const bool numbered = !left.empty() && std::all_of(left.begin(), left.end(), [](unsigned char c) { return std::isdigit(c); });
 
@@ -892,6 +1157,11 @@ namespace blitzdj
         if (tags.title.empty())
         {
             tags.title = stripTrackNumber(fromPath(filePath.stem()));
+        }
+
+        for (auto& artist : tags.artists)
+        {
+            artist = toValidUtf8(artist);
         }
 
         auto track = makeLocalTrack(path, tags.title, {}, tags.album, tags.durationMs);
@@ -958,7 +1228,9 @@ namespace blitzdj
 
     bool matchesLocalFilter(const SpotifyTrack& track, const std::string& filter)
     {
-        const auto haystack = lower(track.name + " " + track.artist + " " + track.album + " " + localTrackPath(track.uri));
+        const auto path = toPath(localTrackPath(track.uri));
+        const auto haystack = lower(track.name + " " + track.artist + " " + track.album + " " +
+            fromPath(path.parent_path().filename()) + " " + fromPath(path.filename()));
         std::istringstream words(lower(filter));
         std::string word;
         bool any = false;

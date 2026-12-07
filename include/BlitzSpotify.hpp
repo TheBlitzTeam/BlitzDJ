@@ -273,6 +273,8 @@ namespace blitzdj
 
         void clearOwnError();
 
+        void adoptActiveDevice(const SpotifyPlayback& playback);
+
         SpotifyResponse request(
             const std::string& method,
             const std::string& endpoint,

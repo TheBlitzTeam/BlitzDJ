@@ -67,10 +67,18 @@ namespace
         std::error_code error;
         std::filesystem::create_directories(path.parent_path(), error);
 
-        std::ofstream file(path, std::ios::trunc);
+        const auto text = data.dump(2, ' ', false, Json::error_handler_t::replace);
+        auto temporary = path;
+        temporary += ".tmp";
 
-        if (file)
-            file << data.dump(2);
+        {
+            std::ofstream file(temporary, std::ios::trunc);
+
+            if (!file || !(file << text))
+                return;
+        }
+
+        std::filesystem::rename(temporary, path, error);
     }
 
     void enableTerminalColors()
@@ -118,12 +126,52 @@ namespace
             << "--------------------------------------------\n\n";
     }
 
+    bool readLine(std::string& value)
+    {
+#ifdef _WIN32
+        HANDLE console = GetStdHandle(STD_INPUT_HANDLE);
+        DWORD mode = 0;
+
+        if (console != INVALID_HANDLE_VALUE && GetConsoleMode(console, &mode))
+        {
+            std::wstring line;
+            wchar_t buffer[256];
+            DWORD read = 0;
+
+            do
+            {
+                if (!ReadConsoleW(console, buffer, 256, &read, nullptr) || read == 0)
+                    return false;
+
+                line.append(buffer, read);
+            }
+            while (line.back() != L'\n');
+
+            while (!line.empty() && (line.back() == L'\n' || line.back() == L'\r'))
+                line.pop_back();
+
+            if (!line.empty() && line.front() == L'\x1a')
+                return false;
+
+            const int length = static_cast<int>(line.size());
+            const int size = WideCharToMultiByte(CP_UTF8, 0, line.data(), length, nullptr, 0, nullptr, nullptr);
+
+            value.assign(static_cast<std::size_t>(size), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, line.data(), length, value.data(), size, nullptr, nullptr);
+            return true;
+        }
+#endif
+        return static_cast<bool>(std::getline(std::cin, value));
+    }
+
     std::string input(const std::string& prompt)
     {
-        std::cout << prompt;
+        std::cout << prompt << std::flush;
 
         std::string value;
-        std::getline(std::cin, value);
+
+        if (!readLine(value))
+            std::cin.setstate(std::ios::eofbit);
 
         return value;
     }
@@ -131,6 +179,9 @@ namespace
     int number(const std::string& prompt)
     {
         const auto value = input(prompt);
+
+        if (value.empty() && !std::cin)
+            return 0;
 
         try
         {
@@ -263,6 +314,7 @@ namespace
     void spotifyLogin(BlitzDJ& dj)
     {
         header("SPOTIFY AUTHENTICATION");
+        dj.clearError();
 
         if (dj.isAuthenticated())
         {
@@ -341,6 +393,8 @@ namespace
             if (choice == 0)
                 return;
 
+            dj.clearError();
+
             bool success = false;
 
             switch (choice)
@@ -365,8 +419,7 @@ namespace
                 {
                     int volume = number("Volume (0-100): ");
 
-                    if (volume >= 0 && volume <= 100)
-                        success = dj.spotify().setVolume(volume);
+                    success = dj.spotify().setVolume(volume);
 
                     break;
                 }
@@ -375,11 +428,10 @@ namespace
                 {
                     int seconds = number("Position in seconds: ");
 
-                    if (seconds >= 0 &&
-                        seconds <= std::numeric_limits<int>::max() / 1000)
-                    {
-                        success = dj.spotify().seek(seconds * 1000);
-                    }
+                    const bool valid = seconds >= 0 &&
+                        seconds <= std::numeric_limits<int>::max() / 1000;
+
+                    success = dj.spotify().seek(valid ? seconds * 1000 : -1);
 
                     break;
                 }
@@ -397,12 +449,7 @@ namespace
 
                     auto mode = input("Repeat mode: ");
 
-                    if (mode == "off" ||
-                        mode == "track" ||
-                        mode == "context")
-                    {
-                        success = dj.spotify().setRepeat(mode);
-                    }
+                    success = dj.spotify().setRepeat(mode);
 
                     break;
                 }
@@ -426,6 +473,8 @@ namespace
 
         if (query.empty())
             return;
+
+        dj.clearError();
 
         auto tracks = dj.search(query);
 
@@ -468,7 +517,7 @@ namespace
                 break;
 
             case 3:
-                dj.ai().addFavoriteTrack(track.id);
+                dj.addFavoriteTrack(track.id);
                 std::cout << "Track added to favorites.\n";
                 break;
 
@@ -482,6 +531,7 @@ namespace
     void recommendationsMenu(BlitzDJ& dj)
     {
         header("BLITZ AI RECOMMENDATIONS");
+        dj.clearError();
 
         auto query = input("Genre or artist: ");
 
@@ -528,6 +578,8 @@ namespace
     void spotifyDevicesMenu(BlitzDJ& dj)
     {
         header("SPOTIFY DEVICES");
+
+        dj.clearError();
 
         auto devices = dj.spotify().getDevices();
 
@@ -751,7 +803,19 @@ namespace
                 << "\n"
                 << "Worker: "
                 << (dj.isRunning() ? "RUNNING" : "STOPPED")
-                << "\n\n"
+                << "\n"
+                << "Explicit songs: "
+                << (dj.avoidsExplicit() ? "AVOIDED" : "ALLOWED")
+                << "\n";
+
+            if (const auto next = dj.getUpNext())
+                std::cout << "Up next: " << next->name << " - " << next->artist << "\n";
+
+            if (const auto error = dj.getLastError(); dj.isRunning() && !error.empty())
+                std::cout << "Last error: " << error << "\n";
+
+            std::cout
+                << "\n"
                 << "[1] Start AutoDJ\n"
                 << "[2] Stop AutoDJ\n"
                 << "[3] Enable / Disable AutoDJ\n"
@@ -759,12 +823,15 @@ namespace
                 << "[5] Queue Recommendations\n"
                 << "[6] Add Favorite Artist\n"
                 << "[7] Clear AI History\n"
+                << "[8] Avoid / Allow Explicit Songs\n"
                 << "[0] Back\n\n";
 
             int choice = number("Select: ");
 
             if (choice == 0)
                 return;
+
+            dj.clearError();
 
             switch (choice)
             {
@@ -816,7 +883,7 @@ namespace
                     auto artist = input("Favorite artist: ");
 
                     if (!artist.empty())
-                        dj.ai().addFavoriteArtist(artist);
+                        dj.addFavoriteArtist(artist);
 
                     break;
                 }
@@ -824,6 +891,11 @@ namespace
                 case 7:
                     dj.ai().clearHistory();
                     std::cout << "AI history cleared.\n";
+                    break;
+
+                case 8:
+                    dj.setAvoidExplicit(!dj.avoidsExplicit());
+                    std::cout << "Explicit song setting updated.\n";
                     break;
 
                 default:
@@ -914,6 +986,10 @@ int main()
     {
         header("INITIAL SETUP");
         clientId = input("Spotify Client ID: ");
+
+        const auto first = clientId.find_first_not_of(" \t\r\n");
+        const auto last = clientId.find_last_not_of(" \t\r\n");
+        clientId = first == std::string::npos ? std::string() : clientId.substr(first, last - first + 1);
     }
 
     if (clientId.empty())
@@ -929,6 +1005,7 @@ int main()
     config.autoDJ = true;
     config.autoPlay = false;
     config.searchQuery = settings.value("search_query", std::string("electronic music"));
+    config.avoidExplicit = settings.value("avoid_explicit", false);
     config.updateIntervalMs = 5000;
     config.queueThresholdMs = 30000;
 
@@ -957,18 +1034,38 @@ int main()
     for (const auto& artist : settings.value("favorite_artists", Json::array()))
     {
         if (artist.is_string())
-            dj.ai().addFavoriteArtist(artist.get<std::string>());
+            dj.addFavoriteArtist(artist.get<std::string>());
     }
 
-    settings["client_id"] = clientId;
-    saveSettings(settingsPath, settings);
+    const auto persist = [&]
+    {
+        if (dj.isAuthenticated())
+            settings["client_id"] = clientId;
+
+        settings["search_query"] = dj.getSearchQuery();
+        settings["favorite_artists"] = dj.ai().getFavoriteArtists();
+        settings["avoid_explicit"] = dj.avoidsExplicit();
+        saveSettings(settingsPath, settings);
+    };
 
     if (!dj.isAuthenticated())
     {
         header("SPOTIFY AUTHENTICATION");
-        result(connectSpotify(dj), dj);
+
+        const bool connected = connectSpotify(dj);
+        result(connected, dj);
+
+        if (!connected)
+        {
+            std::cout
+                << "\nIf the Client ID is wrong, remove \"client_id\" from:\n"
+                << settingsPath.u8string() << "\n";
+        }
+
         wait();
     }
+
+    persist();
 
 #if BLITZDJ_HAS_BLUETOOTH
     Bluetooth bluetooth;
@@ -1039,13 +1136,12 @@ int main()
                 wait();
                 break;
         }
+
+        persist();
     }
 
     dj.stop();
-
-    settings["search_query"] = dj.getSearchQuery();
-    settings["favorite_artists"] = dj.ai().getFavoriteArtists();
-    saveSettings(settingsPath, settings);
+    persist();
 
 #if BLITZDJ_HAS_BLUETOOTH
     bluetooth.shutdown();

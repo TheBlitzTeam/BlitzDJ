@@ -103,6 +103,18 @@ namespace blitzdj::app
         PreviewVoice,
         BalancedVolume,
         BalancedVolumeDescription,
+        LocalSearchEmpty,
+        NextPick,
+        FavoriteRemoved,
+        FavoriteAddHint,
+        FavoriteRemoveHint,
+        EqualizerTitle,
+        EqualizerBass,
+        EqualizerMid,
+        EqualizerTreble,
+        EqualizerReset,
+        AvoidExplicit,
+        ShortcutsHint,
         Count
     };
 

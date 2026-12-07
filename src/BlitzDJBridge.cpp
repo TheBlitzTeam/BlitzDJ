@@ -193,7 +193,7 @@ extern "C"
         return guarded(handle, [=](BlitzDJ& dj)
         {
             const auto amount = static_cast<std::size_t>(limit > 0 ? limit : 20);
-            return duplicate(tracksJson(dj.getQueue(amount)).dump());
+            return duplicate(tracksJson(dj.getQueue(amount)).dump(-1, ' ', false, Json::error_handler_t::replace));
         }, nullptr);
     }
 
@@ -226,7 +226,7 @@ extern "C"
                 }}
             };
 
-            return duplicate(data.dump());
+            return duplicate(data.dump(-1, ' ', false, Json::error_handler_t::replace));
         }, nullptr);
     }
 
@@ -248,21 +248,21 @@ extern "C"
                 });
             }
 
-            return duplicate(array.dump());
+            return duplicate(array.dump(-1, ' ', false, Json::error_handler_t::replace));
         }, nullptr);
     }
 
     char* blitzdj_search_json(blitzdj_handle* handle, const char* query, int limit)
     {
         const auto text = safe(query);
-        return guarded(handle, [&](BlitzDJ& dj) { return duplicate(tracksJson(dj.search(text, limit)).dump()); }, nullptr);
+        return guarded(handle, [&](BlitzDJ& dj) { return duplicate(tracksJson(dj.search(text, limit)).dump(-1, ' ', false, Json::error_handler_t::replace)); }, nullptr);
     }
 
     char* blitzdj_recommend_json(blitzdj_handle* handle, const char* query, int count)
     {
         const auto text = safe(query);
         const auto amount = static_cast<std::size_t>(count > 0 ? count : 10);
-        return guarded(handle, [&](BlitzDJ& dj) { return duplicate(tracksJson(dj.recommend(text, amount)).dump()); }, nullptr);
+        return guarded(handle, [&](BlitzDJ& dj) { return duplicate(tracksJson(dj.recommend(text, amount)).dump(-1, ' ', false, Json::error_handler_t::replace)); }, nullptr);
     }
 
     int blitzdj_play_track(blitzdj_handle* handle, const char* track_uri)
@@ -322,13 +322,13 @@ extern "C"
     void blitzdj_add_favorite_artist(blitzdj_handle* handle, const char* artist)
     {
         const auto name = safe(artist);
-        guarded(handle, [&](BlitzDJ& dj) { dj.ai().addFavoriteArtist(name); return 0; }, 0);
+        guarded(handle, [&](BlitzDJ& dj) { dj.addFavoriteArtist(name); return 0; }, 0);
     }
 
     void blitzdj_add_favorite_track(blitzdj_handle* handle, const char* track_id)
     {
         const auto id = safe(track_id);
-        guarded(handle, [&](BlitzDJ& dj) { dj.ai().addFavoriteTrack(id); return 0; }, 0);
+        guarded(handle, [&](BlitzDJ& dj) { dj.addFavoriteTrack(id); return 0; }, 0);
     }
 
     int blitzdj_set_source(blitzdj_handle* handle, const char* source)
@@ -425,7 +425,7 @@ extern "C"
                 tracks.resize(static_cast<std::size_t>(limit));
             }
 
-            return duplicate(tracksJson(tracks).dump());
+            return duplicate(tracksJson(tracks).dump(-1, ' ', false, Json::error_handler_t::replace));
         }, nullptr);
     }
 
@@ -484,7 +484,7 @@ extern "C"
                 {"normalize", dj.local().isNormalizeEnabled()}
             };
 
-            return duplicate(status.dump());
+            return duplicate(status.dump(-1, ' ', false, Json::error_handler_t::replace));
         }, nullptr);
     }
 

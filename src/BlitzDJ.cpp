@@ -92,6 +92,7 @@ namespace blitzdj
 
         spotify_.loadSession();
         loadProfile();
+        initialized_ = true;
         return true;
     }
 
@@ -127,6 +128,8 @@ namespace blitzdj
             return false;
         }
 
+        Lock lock(profileMutex_);
+
         std::error_code error;
         const std::filesystem::path path(profilePath_);
 
@@ -145,7 +148,7 @@ namespace blitzdj
                 return false;
             }
 
-            file << ai_.exportProfile().dump();
+            file << ai_.exportProfile().dump(-1, ' ', false, Json::error_handler_t::replace);
         }
 
         std::filesystem::rename(temporary, path, error);
@@ -241,6 +244,11 @@ namespace blitzdj
             return false;
         }
 
+        {
+            Lock lock(stateMutex_);
+            lastPlayback_.reset();
+        }
+
         seedFromAccount();
 
         if (autoDJEnabled_.load() && config_.initialQueueSize > 0)
@@ -287,6 +295,8 @@ namespace blitzdj
         {
             worker_.join();
         }
+
+        restoreSpotifyVolume(true);
     }
 
     void BlitzDJ::runLoop()
@@ -340,7 +350,21 @@ namespace blitzdj
 
     void BlitzDJ::seedFromAccount()
     {
-        if (seeded_.exchange(true) || !config_.useListeningHistory || !spotify_.isAuthenticated())
+        if (!config_.useListeningHistory || !spotify_.isAuthenticated())
+        {
+            return;
+        }
+
+        {
+            Lock lock(stateMutex_);
+
+            if (std::chrono::steady_clock::now() < seedRetryAt_)
+            {
+                return;
+            }
+        }
+
+        if (seeded_.exchange(true))
         {
             return;
         }
@@ -362,6 +386,13 @@ namespace blitzdj
         {
             ai_.recordPlayed(*it);
         }
+
+        if (artists.empty() && recent.empty() && !spotify_.getLastError().empty())
+        {
+            Lock lock(stateMutex_);
+            seedRetryAt_ = std::chrono::steady_clock::now() + std::chrono::minutes(1);
+            seeded_.store(false);
+        }
     }
 
     bool BlitzDJ::updateAutoDJ()
@@ -376,7 +407,28 @@ namespace blitzdj
             return false;
         }
 
+        bool ranOut = false;
+
+        {
+            Lock lock(stateMutex_);
+
+            if (lastPlayback_ && lastPlayback_->playing && !playback->playing && playback->progressMs == 0 &&
+                !playback->track.id.empty() && lastPlayback_->track.id == playback->track.id &&
+                lastQueuedTrackId_ != playback->track.id)
+            {
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - lastPlaybackAt_).count();
+
+                ranOut = lastPlayback_->progressMs + elapsed >= lastPlayback_->durationMs - config_.queueThresholdMs;
+            }
+        }
+
         observePlayback(*playback);
+
+        if (ranOut)
+        {
+            return playNextRecommendedTrack();
+        }
 
         if (!playback->playing || playback->track.id.empty())
         {
@@ -420,6 +472,39 @@ namespace blitzdj
         Lock lock(stateMutex_);
         lastQueuedTrackId_ = playback->track.id;
         nextAttemptAt_ = {};
+        return true;
+    }
+
+    bool BlitzDJ::playNextRecommendedTrack()
+    {
+        std::optional<SpotifyTrack> next;
+
+        {
+            Lock lock(stateMutex_);
+            next = std::move(nextPick_);
+            nextPick_.reset();
+            nextPickFor_.clear();
+        }
+
+        if (!next || ai_.scoreTrack(*next) <= -std::numeric_limits<double>::infinity())
+        {
+            const auto selected = selectFromQueries(1, config_.searchLimit);
+
+            if (selected.empty())
+            {
+                return false;
+            }
+
+            next = selected.front();
+        }
+
+        if (!spotify_.playTrack(next->uri))
+        {
+            setError(spotify_.getLastError());
+            return false;
+        }
+
+        ai_.markQueued(*next);
         return true;
     }
 
@@ -512,8 +597,12 @@ namespace blitzdj
 
             if (changed && lastPlayback_)
             {
-                previous = lastPlayback_;
                 elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastPlaybackAt_);
+
+                if (elapsed.count() <= std::max(60000, config_.maxIdleIntervalMs * 3))
+                {
+                    previous = lastPlayback_;
+                }
             }
 
             lastPlayback_ = playback;
@@ -573,7 +662,7 @@ namespace blitzdj
             {
                 const auto playback = local_->getPlayback();
 
-                if (playback && playback->track.id == id && playback->progressMs < 30000 && isLocal())
+                if (playback && playback->playing && playback->track.id == id && playback->progressMs < 30000 && isLocal())
                 {
                     local_->playVoice(clip);
                 }
@@ -1316,6 +1405,67 @@ namespace blitzdj
 
         Lock lock(stateMutex_);
         return lastError_;
+    }
+
+    void BlitzDJ::clearError()
+    {
+        spotify_.clearError();
+
+        Lock lock(stateMutex_);
+        lastError_.clear();
+    }
+
+    void BlitzDJ::addFavoriteArtist(const std::string& artist)
+    {
+        ai_.addFavoriteArtist(artist);
+        local_->ai().addFavoriteArtist(artist);
+        persistFavorites();
+    }
+
+    void BlitzDJ::addFavoriteTrack(const std::string& trackId)
+    {
+        ai_.addFavoriteTrack(trackId);
+        local_->ai().addFavoriteTrack(trackId);
+        persistFavorites();
+    }
+
+    void BlitzDJ::removeFavoriteArtist(const std::string& artist)
+    {
+        ai_.removeFavoriteArtist(artist);
+        local_->ai().removeFavoriteArtist(artist);
+        persistFavorites();
+    }
+
+    void BlitzDJ::persistFavorites()
+    {
+        if (!initialized_)
+        {
+            return;
+        }
+
+        saveProfile();
+        local_->saveProfile();
+    }
+
+    void BlitzDJ::setAvoidExplicit(bool enabled)
+    {
+        for (BlitzAI* ai : {&ai_, &local_->ai()})
+        {
+            auto config = ai->getConfig();
+            config.avoidExplicit = enabled;
+            ai->setConfig(config);
+        }
+
+        Lock lock(stateMutex_);
+        config_.avoidExplicit = enabled;
+        nextPick_.reset();
+        nextPickFor_.clear();
+    }
+
+    bool BlitzDJ::avoidsExplicit() const
+    {
+        Lock lock(stateMutex_);
+        return config_.avoidExplicit;
     }
 
     void BlitzDJ::setError(const std::string& message)

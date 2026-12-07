@@ -118,7 +118,19 @@ namespace blitzdj::app
             "Every 3 songs",
             "Hear the voice",
             "Balanced volume",
-            "Evens out loud and quiet songs and skips silence between tracks."
+            "Evens out loud and quiet songs and skips silence between tracks.",
+            "Search your music and play or queue any song.",
+            "AutoDJ pick: %s",
+            "%s removed from favorites.",
+            "Add artist to favorites",
+            "Remove artist from favorites",
+            "Equalizer",
+            "Bass: %+d dB",
+            "Mid: %+d dB",
+            "Treble: %+d dB",
+            "Reset equalizer",
+            "Avoid explicit songs",
+            "Shortcuts: Space play/pause • Left/Right seek 10 s • Ctrl+Left/Right previous/next • Up/Down volume • Ctrl+F search"
         };
 
         constexpr const char* portugueseTexts[] = {
@@ -220,7 +232,19 @@ namespace blitzdj::app
             "A cada 3",
             "Ouvir a voz",
             "Volume equilibrado",
-            "Iguala músicas altas e baixas e pula o silêncio entre as faixas."
+            "Iguala músicas altas e baixas e pula o silêncio entre as faixas.",
+            "Busque nas suas músicas e toque ou enfileire qualquer uma.",
+            "Escolha do AutoDJ: %s",
+            "%s removido dos favoritos.",
+            "Favoritar artista",
+            "Remover artista dos favoritos",
+            "Equalizador",
+            "Graves: %+d dB",
+            "Médios: %+d dB",
+            "Agudos: %+d dB",
+            "Zerar equalizador",
+            "Evitar músicas explícitas",
+            "Atalhos: Espaço toca/pausa • Esquerda/Direita pula 10 s • Ctrl+Esquerda/Direita troca de música • Cima/Baixo volume • Ctrl+F busca"
         };
 
         static_assert(sizeof(english) / sizeof(english[0]) == static_cast<int>(Text::Count));

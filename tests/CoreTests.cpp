@@ -1617,6 +1617,193 @@ namespace
         check(!timeout.waitForRedirect(std::chrono::seconds(1)).has_value(), "timeout returns nothing");
     }
 
+    void testEqualizer()
+    {
+        const auto directory = std::filesystem::temp_directory_path() / "blitzdj-equalizer-test";
+        std::filesystem::remove_all(directory);
+        std::filesystem::create_directories(directory);
+
+        writeWavSegments(directory / "low.wav", {{3000, 60.0, 0.1}});
+
+        auto level = [&directory](const Equalizer& equalizer)
+        {
+            LocalDJConfig config;
+            config.noDevice = true;
+            config.autoDJ = false;
+            config.channels = 1;
+            config.normalize = false;
+            config.limiter = false;
+            config.equalizer = equalizer;
+
+            LocalDJ dj(config);
+            dj.initialize();
+            dj.scanFolder(directory.string());
+            dj.play();
+
+            const auto samples = dj.renderOffline(1500);
+            return rms(samples, 700 * 48, 700 * 48);
+        };
+
+        const double flat = level(Equalizer{});
+        check(flat > 0.0, "equalizer test tone plays");
+        check(level(Equalizer{12.0f, 0.0f, 0.0f}) > flat * 2.5, "bass boost raises low tones");
+        check(level(Equalizer{-12.0f, 0.0f, 0.0f}) < flat * 0.45, "bass cut lowers low tones");
+
+        const double treble = level(Equalizer{0.0f, 0.0f, 12.0f});
+        check(treble > flat * 0.95 && treble < flat * 1.05, "treble leaves low tones alone");
+
+        LocalDJ limited;
+        limited.setEqualizer(Equalizer{40.0f, -40.0f, 3.0f});
+        const auto applied = limited.getEqualizer();
+        check(applied.bassDb == 12.0f && applied.midDb == -12.0f && applied.trebleDb == 3.0f, "equalizer range limited");
+
+        std::filesystem::remove_all(directory);
+    }
+
+    void testFavoritesPersist()
+    {
+        const auto directory = std::filesystem::temp_directory_path() / std::filesystem::u8path("blitzdj-JoÃ£o-test");
+        std::filesystem::remove_all(directory);
+        std::filesystem::create_directories(directory);
+
+        BlitzDJConfig config;
+        config.clientId = "client";
+        config.sessionPath = (directory / "session.json").string();
+
+        std::vector<HttpRequest> log;
+        auto handler = [](const HttpRequest&)
+        {
+            return HttpResponse{};
+        };
+
+        {
+            BlitzDJ dj(config);
+            dj.spotify().setHttpClient(std::make_unique<FakeHttpClient>(log, handler));
+            dj.initialize();
+            dj.addFavoriteArtist("Daft Punk");
+            dj.addFavoriteTrack("song1");
+        }
+
+        {
+            BlitzDJ dj(config);
+            dj.spotify().setHttpClient(std::make_unique<FakeHttpClient>(log, handler));
+            dj.initialize();
+            check(dj.ai().getFavoriteArtists().size() == 1 && dj.ai().getFavoriteTracks().size() == 1, "favorites survive restart");
+            check(dj.local().ai().getFavoriteArtists().size() == 1, "favorites shared with local player");
+            dj.removeFavoriteArtist("Daft Punk");
+        }
+
+        BlitzDJ dj(config);
+        dj.spotify().setHttpClient(std::make_unique<FakeHttpClient>(log, handler));
+        dj.initialize();
+        check(dj.ai().getFavoriteArtists().empty(), "removed favorite stays removed");
+
+        std::filesystem::remove_all(directory);
+    }
+
+    void testAutoDJRunsOut()
+    {
+        std::vector<HttpRequest> log;
+        bool playing = true;
+        int progress = 185000;
+        std::string started;
+
+        auto handler = [&](const HttpRequest& request)
+        {
+            HttpResponse response;
+            response.statusCode = 200;
+
+            if (request.url.find("/search") != std::string::npos)
+            {
+                response.body = R"({"tracks":{"items":[{"id":"fresh","uri":"spotify:track:fresh","name":"Fresh","artists":[{"name":"Band"}]}]}})";
+            }
+            else if (request.method == "GET" && request.url.find("/me/player/queue") != std::string::npos)
+            {
+                response.body = R"({"queue":[]})";
+            }
+            else if (request.method == "POST")
+            {
+                response.statusCode = 500;
+            }
+            else if (request.method == "PUT" && request.url.find("/me/player/play") != std::string::npos)
+            {
+                started = request.body;
+                response.statusCode = 204;
+            }
+            else if (request.url.find("/me/player?") != std::string::npos)
+            {
+                response.body = Json{
+                    {"is_playing", playing},
+                    {"progress_ms", progress},
+                    {"device", {{"id", "kitchen"}, {"name", "Kitchen"}, {"is_active", true}}},
+                    {"item", {{"type", "track"}, {"id", "only"}, {"uri", "spotify:track:only"}, {"name", "Only"}, {"duration_ms", 200000}}}
+                }.dump();
+            }
+            else
+            {
+                response.statusCode = 404;
+            }
+
+            return response;
+        };
+
+        BlitzDJConfig config;
+        config.clientId = "client";
+        config.artistMix = 0.0;
+        config.useListeningHistory = false;
+
+        BlitzDJ dj(config);
+        connect(dj.spotify(), log, handler, "");
+        dj.spotify().setDevice("office");
+
+        dj.update();
+        check(dj.spotify().getDevice() == "kitchen", "commands follow the device that is playing");
+        check(started.empty(), "nothing forced while the song plays");
+
+        playing = false;
+        progress = 0;
+        dj.update();
+        check(started.find("spotify:track:fresh") != std::string::npos, "autodj restarts after running out");
+
+        started.clear();
+        dj.update();
+        check(started.empty(), "autodj restarts only once");
+    }
+
+    void testTagRepair()
+    {
+        const auto directory = std::filesystem::temp_directory_path() / "blitzdj-tag-test";
+        std::filesystem::remove_all(directory);
+        std::filesystem::create_directories(directory);
+
+        auto write = [&directory](const std::string& name, const std::string& data)
+        {
+            std::ofstream file(directory / name, std::ios::binary);
+            file.write(data.data(), static_cast<std::streamsize>(data.size()));
+            file.close();
+            return readLocalTrack((directory / name).string());
+        };
+
+        const std::string latin = std::string("ID3\x04\x00\x00\x00\x00\x00\x0F", 10) +
+            std::string("TIT2\x00\x00\x00\x05\x00\x00", 10) + std::string("\x03" "Caf\xE9", 5);
+        check(write("a.mp3", latin).name == "Caf\xC3\xA9", "latin-1 tag repaired");
+
+        const std::string slash = std::string("ID3\x04\x00\x00\x00\x00\x00\x10", 10) +
+            std::string("TPE1\x00\x00\x00\x06\x00\x00", 10) + std::string("\x03" "AC/DC", 6);
+        const auto band = write("b.mp3", slash);
+        check(band.artists.size() == 1 && band.artist == "AC/DC", "slash kept in artist name");
+
+        const auto numbered = write("01 - Queen - Song.mp3", "x");
+        check(numbered.artist == "Queen" && numbered.name == "Song", "track number removed from file name");
+        check(makeLocalTrack("/m/99 Luftballons.mp3").name == "99 Luftballons", "number in title kept");
+
+        const auto song = makeLocalTrack("/home/users/music/Jazz/take.mp3", "\xC3\x81guas de Mar\xC3\xA7o");
+        check(matchesLocalFilter(song, "\xC3\xA1guas") && matchesLocalFilter(song, "jazz"), "accented search matches");
+        check(!matchesLocalFilter(song, "users"), "search ignores outer folders");
+
+        std::filesystem::remove_all(directory);
+    }
+
     void testBridge()
     {
         auto* handle = blitzdj_create("client", "blitzdj://callback", "");
@@ -1663,6 +1850,10 @@ int main()
     testLoudnessWeighting();
     testCallbackServer();
     testCallbackHandler();
+    testEqualizer();
+    testFavoritesPersist();
+    testAutoDJRunsOut();
+    testTagRepair();
     testBridge();
 
     if (failures == 0)

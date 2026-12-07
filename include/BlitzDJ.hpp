@@ -162,9 +162,17 @@ namespace blitzdj
 
         std::optional<SpotifyTrack> getUpNext() const;
 
+        void addFavoriteArtist(const std::string& artist);
+        void addFavoriteTrack(const std::string& trackId);
+        void removeFavoriteArtist(const std::string& artist);
+
+        void setAvoidExplicit(bool enabled);
+        bool avoidsExplicit() const;
+
         bool saveProfile();
 
         std::string getLastError() const;
+        void clearError();
 
         BlitzSpotify& spotify();
         BlitzAI& ai();
@@ -222,6 +230,13 @@ namespace blitzdj
 
         std::atomic<int> nextDelayMs_{0};
         std::atomic<bool> seeded_{false};
+        std::chrono::steady_clock::time_point seedRetryAt_{};
+
+        std::mutex profileMutex_;
+        bool initialized_ = false;
+
+        void persistFavorites();
+        bool playNextRecommendedTrack();
 
         void runLoop();
 
