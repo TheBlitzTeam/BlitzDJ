@@ -30,6 +30,12 @@ namespace blitzdj
         bool recursive = true
     );
 
+    std::string resolveLocalArtwork(
+        const std::string& path,
+        const std::string& cacheFolder,
+        const std::string& key
+    );
+
     bool matchesLocalFilter(
         const SpotifyTrack& track,
         const std::string& filter

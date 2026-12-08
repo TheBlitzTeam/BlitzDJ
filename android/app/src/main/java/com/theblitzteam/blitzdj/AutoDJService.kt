@@ -10,8 +10,12 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import org.json.JSONObject
 
 class AutoDJService : Service() {
+    private var focus: AudioFocus? = null
+    @Volatile private var resumeOnGain = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -36,6 +40,13 @@ class AutoDJService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
 
+        if (local) {
+            resumeOnGain = false
+            acquireFocus()
+        } else {
+            releaseFocus()
+        }
+
         if (playbackOnly && local) {
             return START_NOT_STICKY
         }
@@ -56,6 +67,7 @@ class AutoDJService : Service() {
     }
 
     override fun onDestroy() {
+        releaseFocus()
         val handle = BlitzClient.currentHandle()
 
         if (handle != 0L) {
@@ -69,6 +81,58 @@ class AutoDJService : Service() {
         }
 
         super.onDestroy()
+    }
+
+    private fun acquireFocus() {
+        val current = focus ?: AudioFocus(
+            this,
+            onPause = { transient -> pauseForFocus(transient) },
+            onResume = { resumeAfterFocus() }
+        ).also { focus = it }
+
+        current.acquire()
+    }
+
+    private fun releaseFocus() {
+        focus?.release()
+        focus = null
+        resumeOnGain = false
+    }
+
+    private fun pauseForFocus(transient: Boolean) {
+        BlitzClient.executor.execute {
+            val handle = BlitzClient.currentHandle()
+
+            if (handle == 0L || !BlitzClient.isLocal(this)) {
+                return@execute
+            }
+
+            val playing = runCatching {
+                JSONObject(NativeBridge.playbackJson(handle)).optBoolean("playing")
+            }.getOrDefault(false)
+
+            resumeOnGain = transient && playing
+
+            if (playing) {
+                NativeBridge.pause(handle)
+            }
+        }
+    }
+
+    private fun resumeAfterFocus() {
+        if (!resumeOnGain) {
+            return
+        }
+
+        resumeOnGain = false
+
+        BlitzClient.executor.execute {
+            val handle = BlitzClient.currentHandle()
+
+            if (handle != 0L && BlitzClient.isLocal(this)) {
+                NativeBridge.play(handle)
+            }
+        }
     }
 
     private fun stopAutoDJ() {

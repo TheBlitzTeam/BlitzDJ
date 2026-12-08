@@ -567,7 +567,7 @@ namespace blitzdj
             auto field = [&data](int offset)
             {
                 std::string value(data + offset, 30);
-                value = value.substr(0, value.find('\0'));
+                value.resize(std::min(value.size(), value.find('\0')));
                 return trim(latin1ToUtf8(value));
             };
 
@@ -737,6 +737,351 @@ namespace blitzdj
 
             file.clear();
             return true;
+        }
+
+        constexpr std::uint32_t MAX_PICTURE = 16 * 1024 * 1024;
+
+        struct Picture
+        {
+            std::string bytes;
+            int type = -1;
+        };
+
+        std::string imageExtension(const std::string& bytes)
+        {
+            if (bytes.size() > 3 && static_cast<unsigned char>(bytes[0]) == 0xFF &&
+                static_cast<unsigned char>(bytes[1]) == 0xD8)
+            {
+                return ".jpg";
+            }
+
+            if (bytes.size() > 8 && bytes.compare(0, 8, "\x89PNG\r\n\x1a\n") == 0)
+            {
+                return ".png";
+            }
+
+            return {};
+        }
+
+        void offerPicture(Picture& best, std::string bytes, int type)
+        {
+            if (imageExtension(bytes).empty())
+            {
+                return;
+            }
+
+            const bool better = best.bytes.empty() || (type == 3 && best.type != 3);
+
+            if (better)
+            {
+                best.bytes = std::move(bytes);
+                best.type = type;
+            }
+        }
+
+        std::string removeUnsynchronisation(const std::string& data)
+        {
+            std::string output;
+            output.reserve(data.size());
+
+            for (std::size_t i = 0; i < data.size(); ++i)
+            {
+                output.push_back(data[i]);
+
+                if (static_cast<unsigned char>(data[i]) == 0xFF && i + 1 < data.size() && data[i + 1] == '\0')
+                {
+                    ++i;
+                }
+            }
+
+            return output;
+        }
+
+        std::size_t skipId3String(const std::string& data, std::size_t position, int encoding)
+        {
+            if (encoding == 1 || encoding == 2)
+            {
+                while (position + 1 < data.size())
+                {
+                    if (data[position] == '\0' && data[position + 1] == '\0')
+                    {
+                        return position + 2;
+                    }
+
+                    position += 2;
+                }
+
+                return std::string::npos;
+            }
+
+            const auto end = data.find('\0', position);
+            return end == std::string::npos ? end : end + 1;
+        }
+
+        void parseId3Picture(Picture& best, const std::string& data, bool legacy)
+        {
+            if (data.size() < 4)
+            {
+                return;
+            }
+
+            const int encoding = static_cast<unsigned char>(data[0]);
+            std::size_t position = 1;
+
+            if (legacy)
+            {
+                position += 3;
+            }
+            else
+            {
+                position = data.find('\0', position);
+
+                if (position == std::string::npos)
+                {
+                    return;
+                }
+
+                ++position;
+            }
+
+            if (position >= data.size())
+            {
+                return;
+            }
+
+            const int type = static_cast<unsigned char>(data[position]);
+            position = skipId3String(data, position + 1, encoding);
+
+            if (position == std::string::npos || position >= data.size())
+            {
+                return;
+            }
+
+            offerPicture(best, data.substr(position), type);
+        }
+
+        void readId3Picture(std::ifstream& file, Picture& best)
+        {
+            unsigned char header[10] = {};
+            file.clear();
+            file.seekg(0);
+
+            if (!file.read(reinterpret_cast<char*>(header), 10) ||
+                header[0] != 'I' || header[1] != 'D' || header[2] != '3')
+            {
+                return;
+            }
+
+            const int version = header[3];
+            const bool tagUnsync = (header[5] & 0x80) != 0;
+            const bool extended = (header[5] & 0x40) != 0;
+            const std::streamoff end = 10 + static_cast<std::streamoff>(synchsafe(header + 6));
+
+            if (extended && version >= 3)
+            {
+                unsigned char size[4] = {};
+
+                if (!file.read(reinterpret_cast<char*>(size), 4))
+                {
+                    return;
+                }
+
+                const std::uint32_t extendedSize = version == 4 ? synchsafe(size) : bigEndian32(size) + 4;
+                file.seekg(10 + static_cast<std::streamoff>(extendedSize));
+            }
+
+            const int idLength = version == 2 ? 3 : 4;
+            const int headerLength = version == 2 ? 6 : 10;
+
+            while (file && file.tellg() + static_cast<std::streamoff>(headerLength) <= end)
+            {
+                unsigned char frame[10] = {};
+
+                if (!file.read(reinterpret_cast<char*>(frame), headerLength) || frame[0] == 0)
+                {
+                    break;
+                }
+
+                const std::string id(reinterpret_cast<const char*>(frame), static_cast<std::size_t>(idLength));
+                std::uint32_t size = 0;
+
+                if (version == 2)
+                {
+                    size = (static_cast<std::uint32_t>(frame[3]) << 16) |
+                        (static_cast<std::uint32_t>(frame[4]) << 8) |
+                        static_cast<std::uint32_t>(frame[5]);
+                }
+                else
+                {
+                    size = version == 4 ? synchsafe(frame + 4) : bigEndian32(frame + 4);
+                }
+
+                if (size == 0 || file.tellg() + static_cast<std::streamoff>(size) > end)
+                {
+                    break;
+                }
+
+                if ((id == "APIC" || id == "PIC") && size <= MAX_PICTURE)
+                {
+                    std::string data(size, '\0');
+
+                    if (!file.read(&data[0], static_cast<std::streamsize>(size)))
+                    {
+                        break;
+                    }
+
+                    const bool frameUnsync = version == 4 && (frame[9] & 0x02) != 0;
+                    const bool lengthIndicator = version == 4 && (frame[9] & 0x01) != 0;
+
+                    if (lengthIndicator)
+                    {
+                        data.erase(0, std::min<std::size_t>(4, data.size()));
+                    }
+
+                    if (frameUnsync || (tagUnsync && version < 4))
+                    {
+                        data = removeUnsynchronisation(data);
+                    }
+
+                    parseId3Picture(best, data, id == "PIC");
+
+                    if (best.type == 3)
+                    {
+                        return;
+                    }
+                }
+                else
+                {
+                    file.seekg(static_cast<std::streamoff>(size), std::ios::cur);
+                }
+            }
+        }
+
+        void parseFlacPicture(Picture& best, const std::string& block)
+        {
+            const auto* data = reinterpret_cast<const unsigned char*>(block.data());
+            std::size_t position = 0;
+
+            auto read = [&](std::uint32_t& value)
+            {
+                if (position + 4 > block.size())
+                {
+                    return false;
+                }
+
+                value = bigEndian32(data + position);
+                position += 4;
+                return true;
+            };
+
+            std::uint32_t type = 0;
+            std::uint32_t length = 0;
+
+            if (!read(type) || !read(length) || length > block.size() - position)
+            {
+                return;
+            }
+
+            position += length;
+
+            if (!read(length) || length > block.size() - position)
+            {
+                return;
+            }
+
+            position += length + 16;
+
+            if (position > block.size() || !read(length) || length > block.size() - position)
+            {
+                return;
+            }
+
+            offerPicture(best, block.substr(position, length), static_cast<int>(type));
+        }
+
+        void readFlacPicture(std::ifstream& file, Picture& best)
+        {
+            char magic[4] = {};
+            file.clear();
+            file.seekg(0);
+
+            if (!file.read(magic, 4) || std::string(magic, 4) != "fLaC")
+            {
+                return;
+            }
+
+            bool last = false;
+
+            while (!last && file)
+            {
+                unsigned char header[4] = {};
+
+                if (!file.read(reinterpret_cast<char*>(header), 4))
+                {
+                    break;
+                }
+
+                last = (header[0] & 0x80) != 0;
+                const int type = header[0] & 0x7F;
+                const std::uint32_t length = (static_cast<std::uint32_t>(header[1]) << 16) |
+                    (static_cast<std::uint32_t>(header[2]) << 8) |
+                    static_cast<std::uint32_t>(header[3]);
+
+                if (type == 6 && length <= MAX_PICTURE)
+                {
+                    std::string block(length, '\0');
+
+                    if (!file.read(&block[0], static_cast<std::streamsize>(length)))
+                    {
+                        break;
+                    }
+
+                    parseFlacPicture(best, block);
+
+                    if (best.type == 3)
+                    {
+                        return;
+                    }
+                }
+                else
+                {
+                    file.seekg(static_cast<std::streamoff>(length), std::ios::cur);
+                }
+            }
+        }
+
+        std::string findFolderArtwork(const fs::path& folder)
+        {
+            static const std::array<const char*, 5> names = {"cover", "folder", "front", "album", "albumart"};
+            std::error_code error;
+            std::map<std::size_t, fs::path> found;
+
+            for (fs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error))
+            {
+                if (!it->is_regular_file(error))
+                {
+                    continue;
+                }
+
+                const auto extension = lower(fromPath(it->path().extension()));
+
+                if (extension != ".jpg" && extension != ".jpeg" && extension != ".png")
+                {
+                    continue;
+                }
+
+                const auto stem = lower(fromPath(it->path().stem()));
+
+                for (std::size_t i = 0; i < names.size(); ++i)
+                {
+                    if (stem == names[i] && found.count(i) == 0)
+                    {
+                        found[i] = it->path();
+                    }
+                }
+            }
+
+            return found.empty() ? std::string() : fromPath(found.begin()->second);
         }
 
         struct OggStream
@@ -1246,5 +1591,82 @@ namespace blitzdj
         }
 
         return any;
+    }
+
+    std::string resolveLocalArtwork(
+        const std::string& path,
+        const std::string& cacheFolder,
+        const std::string& key
+    )
+    {
+        const auto filePath = toPath(path);
+        std::error_code error;
+        fs::path cache;
+
+        if (!cacheFolder.empty() && !key.empty())
+        {
+            cache = toPath(cacheFolder);
+
+            for (const char* extension : {".jpg", ".png"})
+            {
+                const auto cached = cache / toPath(key + extension);
+
+                if (fs::is_regular_file(cached, error) && fs::file_size(cached, error) > 0)
+                {
+                    return fromPath(cached);
+                }
+            }
+        }
+
+        Picture best;
+        const auto extension = lower(fromPath(filePath.extension()));
+
+        {
+            std::ifstream file(filePath, std::ios::binary);
+
+            if (file)
+            {
+                if (extension == ".flac")
+                {
+                    readFlacPicture(file, best);
+                }
+
+                if (best.bytes.empty())
+                {
+                    readId3Picture(file, best);
+                }
+            }
+        }
+
+        if (!best.bytes.empty() && !cache.empty())
+        {
+            fs::create_directories(cache, error);
+
+            const auto target = cache / toPath(key + imageExtension(best.bytes));
+            auto temporary = target;
+            temporary += ".tmp";
+
+            {
+                std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+                output.write(best.bytes.data(), static_cast<std::streamsize>(best.bytes.size()));
+
+                if (!output)
+                {
+                    fs::remove(temporary, error);
+                    return findFolderArtwork(filePath.parent_path());
+                }
+            }
+
+            fs::rename(temporary, target, error);
+
+            if (!error)
+            {
+                return fromPath(target);
+            }
+
+            fs::remove(temporary, error);
+        }
+
+        return findFolderArtwork(filePath.parent_path());
     }
 }

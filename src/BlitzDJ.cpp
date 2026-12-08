@@ -45,8 +45,6 @@ namespace blitzdj
             }
         }
 
-        local_ = std::make_unique<LocalDJ>(localConfig);
-
         std::string dataPath = config.dataPath;
 
         if (dataPath.empty())
@@ -55,6 +53,13 @@ namespace blitzdj
                 ? (std::filesystem::temp_directory_path() / "BlitzDJ").string()
                 : std::filesystem::path(config.sessionPath).parent_path().string();
         }
+
+        if (localConfig.artworkPath.empty())
+        {
+            localConfig.artworkPath = dataPath + "/art";
+        }
+
+        local_ = std::make_unique<LocalDJ>(localConfig);
 
         voice_ = std::make_unique<VoiceEngine>(dataPath);
         voice_->setLanguage(config.announcementLanguage);

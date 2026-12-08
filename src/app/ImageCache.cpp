@@ -7,6 +7,7 @@
 #include "ImageCache.hpp"
 
 #include "HttpClient.hpp"
+#include "LocalLibrary.hpp"
 
 #include <imgui_impl_opengl3_loader.h>
 
@@ -16,6 +17,10 @@
 #include <stb_image.h>
 
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <limits>
 
 namespace blitzdj::app
 {
@@ -146,15 +151,30 @@ namespace blitzdj::app
         result.key = key;
         result.failed = true;
 
-        auto http = createDefaultHttpClient();
+        std::string body;
 
-        HttpRequest request;
-        request.url = url;
-        request.timeoutSeconds = 20;
+        if (isLocalTrackUri(url))
+        {
+            std::ifstream file(std::filesystem::u8path(localTrackPath(url)), std::ios::binary);
+            body.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+        }
+        else
+        {
+            auto http = createDefaultHttpClient();
 
-        const auto response = http->send(request);
+            HttpRequest request;
+            request.url = url;
+            request.timeoutSeconds = 20;
 
-        if (!response.error.empty() || response.statusCode != 200 || response.body.empty())
+            auto response = http->send(request);
+
+            if (response.error.empty() && response.statusCode == 200)
+            {
+                body = std::move(response.body);
+            }
+        }
+
+        if (body.empty() || body.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
         {
             return result;
         }
@@ -164,8 +184,8 @@ namespace blitzdj::app
         int channels = 0;
 
         std::uint8_t* pixels = stbi_load_from_memory(
-            reinterpret_cast<const stbi_uc*>(response.body.data()),
-            static_cast<int>(response.body.size()),
+            reinterpret_cast<const stbi_uc*>(body.data()),
+            static_cast<int>(body.size()),
             &width,
             &height,
             &channels,

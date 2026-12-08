@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <iterator>
 #include <iostream>
 #include <memory>
 #include <sstream>
@@ -887,6 +888,7 @@ namespace
         writeWav(directory / "b.wav", 2000, 550.0, "Bravo", "Artist B");
         writeWav(directory / "c.wav", 2000, 660.0, "Charlie", "Artist C");
         std::ofstream(directory / "broken.mp3") << "not audio";
+        std::ofstream(directory / "folder.jpg") << "art";
 
         LocalDJConfig config;
         config.noDevice = true;
@@ -901,6 +903,7 @@ namespace
         check(dj.playTrack(localTrackUri((directory / "a.wav").string())), "local play track");
         check(dj.getPlayback() && dj.getPlayback()->track.name == "Alpha", "local playback track");
         check(dj.getPlayback() && std::abs(dj.getPlayback()->durationMs - 2000) <= 5, "local duration from decoder");
+        check(dj.getPlayback() && dj.getPlayback()->track.imageUrl == localTrackUri((directory / "folder.jpg").string()), "local playback has folder art");
 
         dj.renderOffline(500);
         auto playback = dj.getPlayback();
@@ -1162,7 +1165,8 @@ namespace
         std::copy(octal, octal + 11, header.begin() + 124);
         std::copy(octal, octal + 7, header.begin() + 100);
         header[156] = type;
-        std::copy(std::string("ustar").begin(), std::string("ustar").end(), header.begin() + 257);
+        const std::string magic = "ustar";
+        std::copy(magic.begin(), magic.end(), header.begin() + 257);
 
         tar += header;
         tar += data;
@@ -1800,6 +1804,75 @@ namespace
         const auto song = makeLocalTrack("/home/users/music/Jazz/take.mp3", "\xC3\x81guas de Mar\xC3\xA7o");
         check(matchesLocalFilter(song, "\xC3\xA1guas") && matchesLocalFilter(song, "jazz"), "accented search matches");
         check(!matchesLocalFilter(song, "users"), "search ignores outer folders");
+
+        const std::string jpeg("\xFF\xD8\xFF\xE0jpegdata", 10);
+        const std::string png("\x89PNG\r\n\x1a\npngdata", 15);
+        const auto cache = (directory / "art").string();
+
+        auto synchsafe = [](std::size_t size)
+        {
+            std::string bytes;
+            bytes.push_back(static_cast<char>((size >> 21) & 0x7F));
+            bytes.push_back(static_cast<char>((size >> 14) & 0x7F));
+            bytes.push_back(static_cast<char>((size >> 7) & 0x7F));
+            bytes.push_back(static_cast<char>(size & 0x7F));
+            return bytes;
+        };
+
+        auto readFile = [](const std::string& path)
+        {
+            std::ifstream file(std::filesystem::u8path(path), std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+        };
+
+        const std::string other = std::string("\x00image/png\x00\x04", 12) + std::string("\x00", 1) + png;
+        const std::string front = std::string("\x00image/jpeg\x00\x03", 13) + std::string("cover\x00", 6) + jpeg;
+        const std::string frames = "APIC" + synchsafe(other.size()) + std::string(2, '\0') + other +
+            "APIC" + synchsafe(front.size()) + std::string(2, '\0') + front;
+        write("art.mp3", std::string("ID3\x04\x00\x00", 6) + synchsafe(frames.size()) + frames);
+
+        const auto mp3Art = resolveLocalArtwork((directory / "art.mp3").string(), cache, "mp3");
+        check(!mp3Art.empty() && mp3Art.size() > 4 && mp3Art.substr(mp3Art.size() - 4) == ".jpg", "id3 front cover extracted");
+        check(readFile(mp3Art) == jpeg, "id3 cover bytes cached");
+        check(resolveLocalArtwork((directory / "art.mp3").string(), cache, "mp3") == mp3Art, "cached cover reused");
+
+        std::string picture;
+        auto big = [&picture](std::uint32_t value)
+        {
+            for (int shift = 24; shift >= 0; shift -= 8)
+            {
+                picture.push_back(static_cast<char>((value >> shift) & 0xFF));
+            }
+        };
+
+        big(3);
+        big(9);
+        picture += "image/png";
+        big(0);
+        big(1);
+        big(1);
+        big(32);
+        big(0);
+        big(static_cast<std::uint32_t>(png.size()));
+        picture += png;
+
+        std::string flac = "fLaC";
+        flac.push_back(static_cast<char>(0x86));
+        flac.push_back(0);
+        flac.push_back(static_cast<char>((picture.size() >> 8) & 0xFF));
+        flac.push_back(static_cast<char>(picture.size() & 0xFF));
+        write("art.flac", flac + picture);
+
+        const auto flacArt = resolveLocalArtwork((directory / "art.flac").string(), cache, "flac");
+        check(readFile(flacArt) == png, "flac picture extracted");
+
+        std::filesystem::create_directories(directory / "Folder");
+        std::ofstream(directory / "Folder" / "song.mp3") << "x";
+        std::ofstream(directory / "Folder" / "Front.PNG") << "a";
+        std::ofstream(directory / "Folder" / "Cover.jpg") << "b";
+        const auto folderArt = resolveLocalArtwork((directory / "Folder" / "song.mp3").string(), cache, "folder");
+        check(std::filesystem::u8path(folderArt).filename() == "Cover.jpg", "folder cover preferred");
+        check(resolveLocalArtwork((directory / "b.mp3").string(), cache, "none").empty(), "no artwork found");
 
         std::filesystem::remove_all(directory);
     }

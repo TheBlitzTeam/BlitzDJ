@@ -79,7 +79,7 @@ namespace blitzdj
 
                 if (found != std::string::npos && found > 0)
                 {
-                    value = value.substr(0, found);
+                    value.resize(found);
                 }
             }
 

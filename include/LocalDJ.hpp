@@ -29,6 +29,7 @@ namespace blitzdj
         int volume = 100;
 
         std::string profilePath;
+        std::string artworkPath;
 
         bool autoDJ = true;
         bool noDevice = false;

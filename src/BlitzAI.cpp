@@ -194,7 +194,7 @@ namespace blitzdj
 
             if (found != std::string::npos && found > 0)
             {
-                title = title.substr(0, found);
+                title.resize(found);
             }
         }
 

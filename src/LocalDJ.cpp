@@ -405,6 +405,7 @@ namespace blitzdj
 
         std::unordered_map<std::string, TrackAnalysis> analyses;
         std::deque<std::string> analysisOrder;
+        std::unordered_map<std::string, std::string> artwork;
         std::deque<SpotifyTrack> analysisQueue;
         std::unordered_set<std::string> analysisPending;
         std::mutex analysisMutex;
@@ -531,7 +532,13 @@ namespace blitzdj
             return options;
         }
 
-        void storeAnalysis(const std::string& id, const TrackAnalysis& analysis)
+        std::string artworkFor(const SpotifyTrack& track) const
+        {
+            const auto path = resolveLocalArtwork(localTrackPath(track.uri), config.artworkPath, track.id);
+            return path.empty() ? std::string() : localTrackUri(path);
+        }
+
+        void storeAnalysis(const std::string& id, const TrackAnalysis& analysis, const std::string& image)
         {
             if (analyses.count(id) == 0)
             {
@@ -539,12 +546,39 @@ namespace blitzdj
             }
 
             analyses[id] = analysis;
+            artwork[id] = image;
 
             while (analysisOrder.size() > ANALYSIS_CACHE_LIMIT)
             {
                 analyses.erase(analysisOrder.front());
+                artwork.erase(analysisOrder.front());
                 analysisOrder.pop_front();
             }
+        }
+
+        void decorate(SpotifyTrack& track) const
+        {
+            if (!track.imageUrl.empty())
+            {
+                return;
+            }
+
+            const auto found = artwork.find(track.id);
+
+            if (found != artwork.end())
+            {
+                track.imageUrl = found->second;
+            }
+        }
+
+        std::optional<SpotifyTrack> decorated(std::optional<SpotifyTrack> track) const
+        {
+            if (track)
+            {
+                decorate(*track);
+            }
+
+            return track;
         }
 
         void requestAnalysis(const SpotifyTrack& track)
@@ -556,7 +590,7 @@ namespace blitzdj
 
             if (config.noDevice)
             {
-                storeAnalysis(track.id, analyzeTrack(localTrackPath(track.uri), analysisOptions()));
+                storeAnalysis(track.id, analyzeTrack(localTrackPath(track.uri), analysisOptions()), artworkFor(track));
                 return;
             }
 
@@ -611,10 +645,11 @@ namespace blitzdj
                 }
 
                 const auto analysis = analyzeTrack(localTrackPath(track.uri), analysisOptions());
+                const auto image = artworkFor(track);
 
                 {
                     Lock lock(mutex);
-                    storeAnalysis(track.id, analysis);
+                    storeAnalysis(track.id, analysis, image);
 
                     if (current && current->track.id == track.id && !current->analyzed)
                     {
@@ -656,8 +691,13 @@ namespace blitzdj
             deck.track = track;
 
             float seconds = 0.0f;
+            const auto known = analyses.find(track.id);
 
-            if (ma_sound_get_length_in_seconds(deck.sound.get(), &seconds) == MA_SUCCESS && seconds > 0.0f)
+            if (known != analyses.end() && known->second.valid && known->second.lengthMs > 0)
+            {
+                deck.lengthMs = known->second.lengthMs;
+            }
+            else if (ma_sound_get_length_in_seconds(deck.sound.get(), &seconds) == MA_SUCCESS && seconds > 0.0f)
             {
                 deck.lengthMs = static_cast<int>(seconds * 1000.0f);
             }
@@ -980,7 +1020,9 @@ namespace blitzdj
                 requestAnalysis(*upNext);
             }
 
-            events.push_back(TrackEvent{current->track, upNext});
+            SpotifyTrack started = current->track;
+            decorate(started);
+            events.push_back(TrackEvent{started, decorated(upNext)});
         }
 
         bool advance(Transition transition, std::optional<SpotifyTrack> requested = std::nullopt)
@@ -1871,6 +1913,11 @@ namespace blitzdj
             tracks.resize(limit);
         }
 
+        for (auto& track : tracks)
+        {
+            impl_->decorate(track);
+        }
+
         return tracks;
     }
 
@@ -1885,6 +1932,7 @@ namespace blitzdj
 
         SpotifyPlayback playback;
         playback.track = impl_->current->track;
+        impl_->decorate(playback.track);
         playback.durationMs = impl_->current->lengthMs;
         playback.progressMs = std::clamp(impl_->cursorMs(*impl_->current), 0, std::max(0, playback.durationMs));
         playback.playing = !impl_->paused;
@@ -1948,7 +1996,7 @@ namespace blitzdj
     std::optional<SpotifyTrack> LocalDJ::getUpNext()
     {
         Lock lock(impl_->mutex);
-        return impl_->peekNext();
+        return impl_->decorated(impl_->peekNext());
     }
 
     void LocalDJ::setTrackListener(TrackListener listener)

@@ -233,7 +233,7 @@ namespace blitzdj
         std::chrono::steady_clock::time_point seedRetryAt_{};
 
         std::mutex profileMutex_;
-        bool initialized_ = false;
+        std::atomic<bool> initialized_{false};
 
         void persistFavorites();
         bool playNextRecommendedTrack();
