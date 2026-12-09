@@ -138,6 +138,11 @@
     <string name="preview_voice">Hear the voice</string>
     <string name="balanced_volume">Balanced volume</string>
     <string name="balanced_volume_description">Evens out loud and quiet songs and skips silence between tracks.</string>
+    <string name="loudness_level">Volume level</string>
+    <string name="loudness_quiet">Quiet</string>
+    <string name="loudness_normal">Normal</string>
+    <string name="loudness_loud">Loud</string>
+    <string name="loudness_level_description">Calibrated to -19, -14 or -11 LUFS, the same levels Spotify uses. The DJ voice follows it too.</string>
     <string name="settings_sound">Sound</string>
     <string name="settings_voice">DJ voice</string>
     <string name="settings_party">Party</string>

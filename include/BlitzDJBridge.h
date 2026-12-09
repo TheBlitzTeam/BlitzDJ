@@ -64,6 +64,8 @@ char* blitzdj_voice_status_json(blitzdj_handle* handle);
 int blitzdj_preview_voice(blitzdj_handle* handle);
 void blitzdj_set_normalize(blitzdj_handle* handle, int enabled);
 int blitzdj_normalize_enabled(blitzdj_handle* handle);
+void blitzdj_set_target_loudness(blitzdj_handle* handle, double lufs);
+double blitzdj_target_loudness(blitzdj_handle* handle);
 
 char* blitzdj_last_error(blitzdj_handle* handle);
 void blitzdj_free_string(char* value);

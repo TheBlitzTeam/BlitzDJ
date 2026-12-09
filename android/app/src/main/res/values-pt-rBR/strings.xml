@@ -134,6 +134,11 @@
     <string name="preview_voice">Ouvir a voz</string>
     <string name="balanced_volume">Volume equilibrado</string>
     <string name="balanced_volume_description">Iguala músicas altas e baixas e pula o silêncio entre as faixas.</string>
+    <string name="loudness_level">Nível de volume</string>
+    <string name="loudness_quiet">Baixo</string>
+    <string name="loudness_normal">Normal</string>
+    <string name="loudness_loud">Alto</string>
+    <string name="loudness_level_description">Calibrado em -19, -14 ou -11 LUFS, os mesmos níveis do Spotify. A voz do DJ acompanha.</string>
     <string name="settings_sound">Som</string>
     <string name="settings_voice">Voz do DJ</string>
     <string name="settings_party">Festa</string>

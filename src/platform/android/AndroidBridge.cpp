@@ -345,6 +345,11 @@ extern "C"
         blitzdj_set_normalize(handleOf(handle), enabled == JNI_TRUE ? 1 : 0);
     }
 
+    JNIEXPORT void JNICALL BLITZDJ_JNI(setTargetLoudness)(JNIEnv*, jobject, jlong handle, jdouble lufs)
+    {
+        blitzdj_set_target_loudness(handleOf(handle), static_cast<double>(lufs));
+    }
+
     JNIEXPORT jstring JNICALL BLITZDJ_JNI(lastError)(JNIEnv* env, jobject, jlong handle)
     {
         return toJava(env, blitzdj_last_error(handleOf(handle)));

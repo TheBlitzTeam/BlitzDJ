@@ -67,6 +67,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var announcementsSwitch: MaterialSwitch
     private lateinit var voiceStatus: TextView
     private lateinit var frequencyChips: ChipGroup
+    private lateinit var loudnessChips: ChipGroup
     private lateinit var previewVoiceButton: MaterialButton
     private lateinit var normalizeSwitch: MaterialSwitch
     private lateinit var sourceToggle: MaterialButtonToggleGroup
@@ -448,6 +449,7 @@ class MainActivity : AppCompatActivity() {
         frequencyChips = findViewById(R.id.frequencyChips)
         previewVoiceButton = findViewById(R.id.previewVoiceButton)
         normalizeSwitch = findViewById(R.id.normalizeSwitch)
+        loudnessChips = findViewById(R.id.loudnessChips)
     }
 
     private fun setupVoice() {
@@ -490,6 +492,26 @@ class MainActivity : AppCompatActivity() {
         normalizeSwitch.setOnCheckedChangeListener { _, enabled ->
             BlitzClient.saveNormalize(this, enabled)
             background({ NativeBridge.setNormalize(it, enabled); true }) { }
+        }
+
+        loudnessChips.check(
+            when (BlitzClient.loudnessLevel(this)) {
+                BlitzClient.LOUDNESS_QUIET -> R.id.loudnessQuiet
+                BlitzClient.LOUDNESS_LOUD -> R.id.loudnessLoud
+                else -> R.id.loudnessNormal
+            }
+        )
+
+        loudnessChips.setOnCheckedStateChangeListener { _, checked ->
+            val level = when (checked.firstOrNull()) {
+                R.id.loudnessQuiet -> BlitzClient.LOUDNESS_QUIET
+                R.id.loudnessLoud -> BlitzClient.LOUDNESS_LOUD
+                else -> BlitzClient.LOUDNESS_NORMAL
+            }
+
+            BlitzClient.saveLoudnessLevel(this, level)
+            val target = BlitzClient.loudnessTarget(level)
+            background({ NativeBridge.setTargetLoudness(it, target); true }) { }
         }
     }
 

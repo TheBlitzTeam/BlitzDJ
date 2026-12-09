@@ -481,7 +481,8 @@ extern "C"
                 {"enabled", dj.announcementsEnabled()},
                 {"frequency", dj.getAnnouncementFrequency()},
                 {"language", dj.getAnnouncementLanguage()},
-                {"normalize", dj.local().isNormalizeEnabled()}
+                {"normalize", dj.local().isNormalizeEnabled()},
+                {"target_loudness", dj.local().getTargetLoudness()}
             };
 
             return duplicate(status.dump(-1, ' ', false, Json::error_handler_t::replace));
@@ -501,6 +502,16 @@ extern "C"
     int blitzdj_normalize_enabled(blitzdj_handle* handle)
     {
         return guarded(handle, [](BlitzDJ& dj) { return dj.local().isNormalizeEnabled() ? 1 : 0; }, 0);
+    }
+
+    void blitzdj_set_target_loudness(blitzdj_handle* handle, double lufs)
+    {
+        guarded(handle, [=](BlitzDJ& dj) { dj.local().setTargetLoudness(lufs); return 0; }, 0);
+    }
+
+    double blitzdj_target_loudness(blitzdj_handle* handle)
+    {
+        return guarded(handle, [](BlitzDJ& dj) { return dj.local().getTargetLoudness(); }, -14.0);
     }
 
     char* blitzdj_last_error(blitzdj_handle* handle)

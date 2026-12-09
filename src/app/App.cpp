@@ -553,10 +553,12 @@ namespace blitzdj::app
         announcements_ = settings_.value("announcements", false);
         announcementFrequency_ = std::clamp(settings_.value("announcement_frequency", 1), 1, 3);
         normalize_ = settings_.value("normalize", true);
+        targetLoudness_ = std::clamp(settings_.value("target_loudness", -14.0), -24.0, -8.0);
 
         dj_->setAnnouncementLanguage(isPortuguese() ? "pt" : "en");
         dj_->setAnnouncementFrequency(announcementFrequency_);
         dj_->local().setNormalize(normalize_);
+        dj_->local().setTargetLoudness(targetLoudness_);
 
         if (announcements_)
         {
@@ -751,6 +753,7 @@ namespace blitzdj::app
         settings_["announcements"] = announcements_;
         settings_["announcement_frequency"] = announcementFrequency_;
         settings_["normalize"] = normalize_;
+        settings_["target_loudness"] = targetLoudness_;
 
         settings_["party_mode"] = partyMode_;
         settings_["proximity_connect"] = proximityConnect_;
@@ -3082,6 +3085,37 @@ namespace blitzdj::app
 
         ImGui::PushFont(fonts_.small);
         wrappedText(tr(Text::BalancedVolumeDescription), TEXT_SECONDARY, inner);
+        ImGui::PopFont();
+
+        const float unit = ImGui::GetFontSize();
+        ImGui::Dummy(ImVec2(0, unit * 0.4f));
+        ImGui::PushFont(fonts_.title);
+        ImGui::TextColored(TEXT_PRIMARY, "%s", tr(Text::LoudnessLevel));
+        ImGui::PopFont();
+
+        const std::pair<double, Text> levels[] = {
+            {-19.0, Text::LoudnessQuiet},
+            {-14.0, Text::LoudnessNormal},
+            {-11.0, Text::LoudnessLoud}
+        };
+
+        for (std::size_t i = 0; i < 3; ++i)
+        {
+            if (i > 0)
+            {
+                ImGui::SameLine(0, unit * 0.5f);
+            }
+
+            if (chip(tr(levels[i].second), std::abs(targetLoudness_ - levels[i].first) < 0.5))
+            {
+                targetLoudness_ = levels[i].first;
+                dj_->local().setTargetLoudness(targetLoudness_);
+                saveSettings();
+            }
+        }
+
+        ImGui::PushFont(fonts_.small);
+        wrappedText(tr(Text::LoudnessLevelDescription), TEXT_SECONDARY, inner);
         ImGui::PopFont();
 
         drawEqualizer(inner);

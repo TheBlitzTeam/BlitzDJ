@@ -1145,9 +1145,18 @@ namespace
         const auto withVoice = dj.renderOffline(600);
         check(beforeVoice > 0.99f && dj.getMusicLevel() < 0.4f, "music ducks under the voice");
         check(peakOf(withVoice) <= 0.95f, "limiter keeps voice and music below full scale");
+        check(peakOf(withVoice) <= 0.9f && dj.getLimiterReduction() <= 1.0f, "lookahead limiter holds the -1 db ceiling");
 
         dj.renderOffline(1800);
         check(!dj.isVoicePlaying() && dj.getMusicLevel() > 0.99f, "music level restores after the voice");
+
+        const auto atTarget = dj.renderOffline(300);
+        dj.setTargetLoudness(-20.0);
+        dj.renderOffline(500);
+        const auto quieter = dj.renderOffline(300);
+        check(std::abs(gainToDecibels(rms(quieter, 0, quieter.size()) / rms(atTarget, 0, atTarget.size())) + 6.0) < 1.0, "music follows the target loudness");
+        dj.setTargetLoudness(-14.0);
+        dj.renderOffline(500);
 
         check(dj.getPlayback() && dj.getPlayback()->track.name == "charlie loud", "trailing silence starts next track early");
 
@@ -1525,6 +1534,110 @@ namespace
         const auto presence = analyzeSamples(tone(3000.0), 22050);
 
         check(presence.loudnessDb - bass.loudnessDb > 5.0, "loudness follows hearing, not raw level");
+    }
+
+    std::vector<float> stereoTone(double frequency, double amplitude, double seconds, int rate, double phase = 0.0)
+    {
+        std::vector<float> samples;
+        const auto frames = static_cast<std::size_t>(seconds * rate);
+
+        for (std::size_t i = 0; i < frames; ++i)
+        {
+            const auto value = static_cast<float>(std::sin(2.0 * 3.14159265358979 * frequency * static_cast<double>(i) / rate + phase) * amplitude);
+            samples.push_back(value);
+            samples.push_back(value);
+        }
+
+        return samples;
+    }
+
+    void testLoudnessCalibration()
+    {
+        const double reference = std::pow(10.0, -23.0 / 20.0);
+        const auto stereo = analyzeInterleaved(stereoTone(1000.0, reference, 6.0, 48000), 2, 48000);
+        check(std::abs(stereo.loudnessDb + 23.0) < 0.15, "ebu reference tone reads -23 lufs");
+
+        std::vector<float> mono;
+
+        for (std::size_t i = 0; i < 48000 * 6; ++i)
+        {
+            mono.push_back(static_cast<float>(std::sin(2.0 * 3.14159265358979 * 1000.0 * static_cast<double>(i) / 48000.0) * reference));
+        }
+
+        check(std::abs(analyzeSamples(mono, 48000).loudnessDb + 26.01) < 0.15, "mono channel counts once");
+        check(std::abs(analyzeInterleaved(stereoTone(1000.0, reference, 6.0, 44100), 2, 44100).loudnessDb + 23.0) < 0.15, "calibration holds at 44.1 khz");
+
+        auto withSilence = stereoTone(1000.0, std::pow(10.0, -20.0 / 20.0), 8.0, 48000);
+        withSilence.resize(withSilence.size() * 2, 0.0f);
+        check(std::abs(analyzeInterleaved(withSilence, 2, 48000).loudnessDb + 20.0) < 0.2, "silence is gated out");
+
+        auto withQuiet = stereoTone(1000.0, std::pow(10.0, -20.0 / 20.0), 8.0, 48000);
+        const auto quiet = stereoTone(1000.0, std::pow(10.0, -40.0 / 20.0), 8.0, 48000);
+        withQuiet.insert(withQuiet.end(), quiet.begin(), quiet.end());
+        check(std::abs(analyzeInterleaved(withQuiet, 2, 48000).loudnessDb + 20.0) < 0.3, "relative gate ignores quiet passages");
+
+        const auto intersample = analyzeInterleaved(stereoTone(12000.0, 1.0, 2.0, 48000, 3.14159265358979 / 4.0), 2, 48000);
+        check(intersample.peak < 0.72 && intersample.truePeakDb > -0.6, "true peak sees inter-sample overs");
+
+        TrackAnalysis loud;
+        loud.loudnessDb = -6.0;
+        loud.truePeakDb = 0.0;
+        AnalysisOptions options;
+        check(std::abs(normalizationGainDb(loud, options) + 8.0) < 0.01, "loud master is cut to target");
+
+        TrackAnalysis dynamic;
+        dynamic.loudnessDb = -24.0;
+        dynamic.truePeakDb = -4.0;
+        check(std::abs(normalizationGainDb(dynamic, options) - 6.0) < 0.01, "boost stops at the true peak ceiling");
+
+        TrackAnalysis silent;
+        check(normalizationGainDb(silent, options) == 0.0, "silence is never boosted");
+    }
+
+    void testVoiceCalibration()
+    {
+        LocalDJConfig config;
+        config.noDevice = true;
+        config.autoDJ = false;
+        config.channels = 2;
+
+        auto clip = [](double amplitude)
+        {
+            VoiceClip value;
+            value.sampleRate = 22050;
+
+            for (int i = 0; i < 22050; ++i)
+            {
+                value.samples.push_back(static_cast<float>(std::sin(2.0 * 3.14159265358979 * 220.0 * i / 22050.0) * amplitude));
+            }
+
+            return value;
+        };
+
+        LocalDJ dj(config);
+        check(dj.initialize(), "voice calibration engine starts");
+        check(dj.playVoice(clip(0.8)), "loud voice plays");
+        const auto loud = dj.renderOffline(800);
+        dj.renderOffline(600);
+        check(dj.playVoice(clip(0.1)), "soft voice plays");
+        const auto soft = dj.renderOffline(800);
+
+        const double loudLevel = rms(loud, 48000 * 2 / 10, 48000);
+        const double softLevel = rms(soft, 48000 * 2 / 10, 48000);
+        check(softLevel > 0.0 && std::abs(gainToDecibels(loudLevel / softLevel)) < 1.0, "voice clips share one loudness");
+        check(peakOf(loud) <= 0.9f, "voice stays under the ceiling");
+
+        const double before = rms(soft, 48000 * 2 / 10, 48000);
+        dj.setTargetLoudness(-20.0);
+        check(std::abs(dj.getTargetLoudness() + 20.0) < 0.01, "target loudness stored");
+        dj.renderOffline(600);
+        check(dj.playVoice(clip(0.1)), "voice plays at new target");
+        const auto lower = dj.renderOffline(800);
+        check(std::abs(gainToDecibels(rms(lower, 48000 * 2 / 10, 48000) / before) + 6.0) < 1.0, "voice follows the target loudness");
+
+        dj.setTargetLoudness(5.0);
+        check(dj.getTargetLoudness() <= -8.0, "target loudness clamped");
+        dj.shutdown();
     }
 
     void testCallbackHandler()
@@ -1921,6 +2034,8 @@ int main()
     testRealAnnouncements();
     testLoginHandling();
     testLoudnessWeighting();
+    testLoudnessCalibration();
+    testVoiceCalibration();
     testCallbackServer();
     testCallbackHandler();
     testEqualizer();

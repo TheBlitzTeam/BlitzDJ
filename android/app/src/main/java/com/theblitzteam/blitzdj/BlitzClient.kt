@@ -17,6 +17,10 @@ object BlitzClient {
     private const val KEY_ANNOUNCEMENTS = "announcements"
     private const val KEY_ANNOUNCEMENT_FREQUENCY = "announcement_frequency"
     private const val KEY_NORMALIZE = "normalize"
+    private const val KEY_LOUDNESS = "loudness_level"
+    const val LOUDNESS_QUIET = "quiet"
+    const val LOUDNESS_NORMAL = "normal"
+    const val LOUDNESS_LOUD = "loud"
     private const val KEY_CROSSFADE = "crossfade_ms"
 
     const val SOURCE_SPOTIFY = "spotify"
@@ -92,6 +96,19 @@ object BlitzClient {
         preferences(context).edit().putBoolean(KEY_NORMALIZE, enabled).apply()
     }
 
+    fun loudnessLevel(context: Context): String =
+        preferences(context).getString(KEY_LOUDNESS, LOUDNESS_NORMAL) ?: LOUDNESS_NORMAL
+
+    fun saveLoudnessLevel(context: Context, level: String) {
+        preferences(context).edit().putString(KEY_LOUDNESS, level).apply()
+    }
+
+    fun loudnessTarget(level: String): Double = when (level) {
+        LOUDNESS_QUIET -> -19.0
+        LOUDNESS_LOUD -> -11.0
+        else -> -14.0
+    }
+
     fun announcementLanguage(context: Context): String {
         val locales = context.resources.configuration.locales
         val language = if (locales.isEmpty) "en" else locales[0].language
@@ -144,6 +161,7 @@ object BlitzClient {
             NativeBridge.setAnnouncementLanguage(handle, announcementLanguage(context))
             NativeBridge.setAnnouncementFrequency(handle, announcementFrequency(context))
             NativeBridge.setNormalize(handle, normalize(context))
+            NativeBridge.setTargetLoudness(handle, loudnessTarget(loudnessLevel(context)))
 
             if (announcements(context)) {
                 NativeBridge.setAnnouncements(handle, true)

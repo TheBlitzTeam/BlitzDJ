@@ -77,6 +77,7 @@ namespace blitzdj::app
         bool announcements_ = false;
         bool normalize_ = true;
         int announcementFrequency_ = 1;
+        double targetLoudness_ = -14.0;
         bool scanningLocal_ = false;
         bool localScanned_ = false;
         std::size_t localCount_ = 0;

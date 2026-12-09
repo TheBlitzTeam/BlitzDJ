@@ -36,8 +36,16 @@ namespace blitzdj
         constexpr int DUCK_OUT_MS = 900;
         constexpr int PAUSE_FADE_MS = 80;
         constexpr int SEEK_FADE_MS = 40;
-        constexpr float LIMITER_THRESHOLD = 0.94f;
-        constexpr double LIMITER_RELEASE_SECONDS = 0.2;
+        constexpr double LIMITER_CEILING_DB = -1.0;
+        constexpr double LIMITER_RELEASE_SECONDS = 0.25;
+        constexpr double LIMITER_LOOKAHEAD_SECONDS = 0.005;
+        constexpr double MIN_TARGET_LOUDNESS = -24.0;
+        constexpr double MAX_TARGET_LOUDNESS = -8.0;
+        constexpr double VOICE_OFFSET_DB = 1.0;
+        constexpr double VOICE_MAX_BOOST_DB = 12.0;
+        constexpr double VOICE_MAX_CUT_DB = 20.0;
+        constexpr double ANALYSIS_RAMP_MS = 1500.0;
+        constexpr double SETTING_RAMP_MS = 400.0;
         constexpr double HALF_PI = 1.57079632679489661923;
         constexpr double PI = 2.0 * HALF_PI;
         constexpr float EQUALIZER_LIMIT_DB = 12.0f;
@@ -70,6 +78,9 @@ namespace blitzdj
             bool analyzed = false;
 
             float gain = 1.0f;
+            float gainFrom = 1.0f;
+            double gainStart = 0.0;
+            double gainLength = 0.0;
             float fadeFrom = 1.0f;
             float fadeTo = 1.0f;
             double fadeStart = 0.0;
@@ -78,6 +89,30 @@ namespace blitzdj
             bool fadeDone(double now) const
             {
                 return fadeLength <= 0.0 || now - fadeStart >= fadeLength;
+            }
+
+            bool gainDone(double now) const
+            {
+                return gainLength <= 0.0 || now - gainStart >= gainLength;
+            }
+
+            float currentGain(double now) const
+            {
+                if (gainDone(now))
+                {
+                    return gain;
+                }
+
+                const auto t = static_cast<float>(std::clamp((now - gainStart) / gainLength, 0.0, 1.0));
+                return gainFrom + (gain - gainFrom) * t;
+            }
+
+            void setGain(double now, float target, double milliseconds)
+            {
+                gainFrom = currentGain(now);
+                gain = target;
+                gainStart = now;
+                gainLength = std::max(0.0, milliseconds);
             }
 
             float fadeFactor(double now) const
@@ -107,7 +142,7 @@ namespace blitzdj
 
             void apply(double now) const
             {
-                ma_sound_set_volume(sound.get(), gain * fadeFactor(now));
+                ma_sound_set_volume(sound.get(), currentGain(now) * fadeFactor(now));
             }
         };
 
@@ -133,10 +168,54 @@ namespace blitzdj
         {
             ma_node_base base;
             ma_uint32 channels = 2;
-            float threshold = LIMITER_THRESHOLD;
+            float ceiling = 0.89f;
             float release = 0.9999f;
-            float gain = 1.0f;
+            std::size_t lookahead = 1;
+            std::vector<float> delay;
+            std::vector<float> holdValues;
+            std::vector<std::size_t> holdFrames;
+            std::size_t holdHead = 0;
+            std::size_t holdSize = 0;
+            std::vector<float> window;
+            double windowSum = 0.0;
+            float envelope = 1.0f;
+            std::size_t frame = 0;
             std::atomic<bool> enabled{true};
+            std::atomic<float> reduction{1.0f};
+
+            void prepare(ma_uint32 channelCount, std::size_t frames)
+            {
+                channels = std::max<ma_uint32>(1, channelCount);
+                lookahead = std::max<std::size_t>(1, frames);
+                delay.assign(lookahead * channels, 0.0f);
+                holdValues.assign(lookahead, 1.0f);
+                holdFrames.assign(lookahead, 0);
+                holdHead = 0;
+                holdSize = 0;
+                window.assign(lookahead, 1.0f);
+                windowSum = static_cast<double>(lookahead);
+                envelope = 1.0f;
+                frame = 0;
+            }
+
+            float hold(float required)
+            {
+                while (holdSize > 0 && holdFrames[holdHead] + lookahead <= frame)
+                {
+                    holdHead = (holdHead + 1) % lookahead;
+                    --holdSize;
+                }
+
+                while (holdSize > 0 && holdValues[(holdHead + holdSize - 1) % lookahead] >= required)
+                {
+                    --holdSize;
+                }
+
+                holdValues[(holdHead + holdSize) % lookahead] = required;
+                holdFrames[(holdHead + holdSize) % lookahead] = frame;
+                ++holdSize;
+                return holdValues[holdHead];
+            }
         };
 
         void processLimiter(ma_node* node, const float** framesIn, ma_uint32* frameCountIn, float** framesOut, ma_uint32* frameCountOut)
@@ -144,51 +223,53 @@ namespace blitzdj
             auto* limiter = reinterpret_cast<LimiterNode*>(node);
             const ma_uint32 frames = std::min(*frameCountIn, *frameCountOut);
             const ma_uint32 channels = limiter->channels;
+            const std::size_t lookahead = limiter->lookahead;
             const float* input = framesIn[0];
             float* output = framesOut[0];
             const bool enabled = limiter->enabled.load(std::memory_order_relaxed);
-            float gain = limiter->gain;
+            float lowest = 1.0f;
 
-            for (ma_uint32 frame = 0; frame < frames; ++frame)
+            for (ma_uint32 index = 0; index < frames; ++index)
             {
-                const float* in = input + frame * channels;
-                float* out = output + frame * channels;
-
-                if (!enabled)
-                {
-                    for (ma_uint32 channel = 0; channel < channels; ++channel)
-                    {
-                        out[channel] = std::clamp(in[channel], -1.0f, 1.0f);
-                    }
-
-                    continue;
-                }
-
+                const float* in = input + index * channels;
+                float* out = output + index * channels;
+                const std::size_t slot = limiter->frame % lookahead;
                 float peak = 0.0f;
 
                 for (ma_uint32 channel = 0; channel < channels; ++channel)
                 {
                     peak = std::max(peak, std::abs(in[channel]));
+                    limiter->delay[slot * channels + channel] = in[channel];
                 }
 
-                const float target = peak * gain > limiter->threshold && peak > 0.0f ? limiter->threshold / peak : 1.0f;
+                const float required = enabled && peak > limiter->ceiling ? limiter->ceiling / peak : 1.0f;
+                const float held = limiter->hold(required);
 
-                if (target < gain)
+                if (held < limiter->envelope)
                 {
-                    gain = target;
+                    limiter->envelope = held;
                 }
                 else
                 {
-                    gain = std::min(target, 1.0f - (1.0f - gain) * limiter->release);
+                    limiter->envelope = held - (held - limiter->envelope) * limiter->release;
                 }
+
+                limiter->windowSum += static_cast<double>(limiter->envelope) - limiter->window[slot];
+                limiter->window[slot] = limiter->envelope;
+
+                const float gain = std::min(1.0f, static_cast<float>(limiter->windowSum / static_cast<double>(lookahead)));
+                const std::size_t oldest = (limiter->frame + 1) % lookahead;
+                lowest = std::min(lowest, gain);
 
                 for (ma_uint32 channel = 0; channel < channels; ++channel)
                 {
-                    out[channel] = std::clamp(in[channel] * gain, -1.0f, 1.0f);
+                    out[channel] = std::clamp(limiter->delay[oldest * channels + channel] * gain, -1.0f, 1.0f);
                 }
+
+                ++limiter->frame;
             }
 
-            limiter->gain = gain;
+            limiter->reduction.store(lowest, std::memory_order_relaxed);
             *frameCountIn = frames;
             *frameCountOut = frames;
         }
@@ -396,6 +477,7 @@ namespace blitzdj
         std::string repeat = "off";
         bool autoDJ = true;
         bool normalize = true;
+        double targetLoudness = -14.0;
         int volume = 100;
         int crossfadeMs = 6000;
 
@@ -426,6 +508,7 @@ namespace blitzdj
         {
             autoDJ = config.autoDJ;
             normalize = config.normalize;
+            targetLoudness = clampTarget(config.targetLoudnessDb);
             volume = std::clamp(config.volume, 0, 100);
             crossfadeMs = std::max(0, config.crossfadeMs);
             equalizer = clampEqualizer(config.equalizer);
@@ -525,10 +608,21 @@ namespace blitzdj
             return static_cast<int>(seconds * 1000.0f);
         }
 
+        static double clampTarget(double value)
+        {
+            return std::isfinite(value) ? std::clamp(value, MIN_TARGET_LOUDNESS, MAX_TARGET_LOUDNESS) : -14.0;
+        }
+
         AnalysisOptions analysisOptions() const
         {
+            return AnalysisOptions{};
+        }
+
+        AnalysisOptions gainOptions() const
+        {
             AnalysisOptions options;
-            options.targetDb = config.targetLoudnessDb;
+            options.targetDb = targetLoudness;
+            options.ceilingDb = LIMITER_CEILING_DB;
             return options;
         }
 
@@ -608,7 +702,7 @@ namespace blitzdj
             analysisWake.notify_one();
         }
 
-        void applyAnalysis(Deck& deck, const TrackAnalysis& analysis)
+        void applyAnalysis(Deck& deck, const TrackAnalysis& analysis, double rampMs = 0.0)
         {
             deck.analyzed = true;
 
@@ -617,12 +711,60 @@ namespace blitzdj
                 return;
             }
 
-            deck.gain = normalize ? static_cast<float>(decibelsToGain(analysis.gainDb)) : 1.0f;
+            const auto target = normalize ? static_cast<float>(decibelsToGain(normalizationGainDb(analysis, gainOptions()))) : 1.0f;
+            deck.setGain(now(), target, rampMs);
 
             if (config.trimSilence && analysis.endMs > 0 && deck.lengthMs > 0)
             {
                 deck.endMs = std::min(deck.lengthMs, analysis.endMs);
             }
+        }
+
+        void refreshGains()
+        {
+            const double time = now();
+
+            auto refresh = [this, time](Deck& deck)
+            {
+                const auto found = analyses.find(deck.track.id);
+
+                if (normalize && found != analyses.end())
+                {
+                    applyAnalysis(deck, found->second, SETTING_RAMP_MS);
+                }
+                else if (!normalize)
+                {
+                    deck.setGain(time, 1.0f, SETTING_RAMP_MS);
+                }
+
+                deck.apply(time);
+            };
+
+            if (current)
+            {
+                refresh(*current);
+            }
+
+            for (auto& deck : fading)
+            {
+                refresh(deck);
+            }
+
+            wakeup.notify_all();
+        }
+
+        float voiceGain(const TrackAnalysis& analysis) const
+        {
+            if (!analysis.valid || analysis.loudnessDb <= -70.0)
+            {
+                return 1.0f;
+            }
+
+            const ma_uint32 channels = engine ? ma_engine_get_channels(engine.get()) : config.channels;
+            const double playedLoudness = analysis.loudnessDb + (channels >= 2 ? gainToDecibels(std::sqrt(2.0)) : 0.0);
+            double gainDb = std::clamp(targetLoudness + VOICE_OFFSET_DB - playedLoudness, -VOICE_MAX_CUT_DB, VOICE_MAX_BOOST_DB);
+            gainDb = std::min(gainDb, LIMITER_CEILING_DB + 1.0 - analysis.truePeakDb);
+            return static_cast<float>(decibelsToGain(gainDb));
         }
 
         void analyzerLoop()
@@ -653,7 +795,7 @@ namespace blitzdj
 
                     if (current && current->track.id == track.id && !current->analyzed)
                     {
-                        applyAnalysis(*current, analysis);
+                        applyAnalysis(*current, analysis, ANALYSIS_RAMP_MS);
                         current->apply(now());
                     }
                 }
@@ -1151,7 +1293,7 @@ namespace blitzdj
         {
             const double time = now();
 
-            if (current && !current->fadeDone(time))
+            if (current && (!current->fadeDone(time) || !current->gainDone(time)))
             {
                 return true;
             }
@@ -1294,11 +1436,13 @@ namespace blitzdj
 
             const ma_uint32 channels = ma_engine_get_channels(engine.get());
             limiter = std::make_unique<LimiterNode>();
-            limiter->channels = channels;
             limiter->enabled.store(config.limiter);
 
-            const double releaseFrames = LIMITER_RELEASE_SECONDS * ma_engine_get_sample_rate(engine.get());
+            const double rate = ma_engine_get_sample_rate(engine.get());
+            const double releaseFrames = LIMITER_RELEASE_SECONDS * rate;
             limiter->release = static_cast<float>(std::exp(-1.0 / std::max(1.0, releaseFrames)));
+            limiter->ceiling = static_cast<float>(decibelsToGain(LIMITER_CEILING_DB));
+            limiter->prepare(channels, static_cast<std::size_t>(LIMITER_LOOKAHEAD_SECONDS * rate));
 
             ma_node_config nodeConfig = ma_node_config_init();
             nodeConfig.vtable = &limiterVtable;
@@ -2007,6 +2151,7 @@ namespace blitzdj
 
     bool LocalDJ::playVoice(const VoiceClip& clip)
     {
+        const auto measured = clip.sampleRate > 0 ? analyzeSamples(clip.samples, clip.sampleRate) : TrackAnalysis{};
         Lock lock(impl_->mutex);
 
         if (clip.samples.empty() || clip.sampleRate <= 0)
@@ -2048,6 +2193,7 @@ namespace blitzdj
             return false;
         }
 
+        ma_sound_set_volume(voice->sound.get(), impl_->voiceGain(measured));
         impl_->voices.clear();
 
         if (impl_->current && !impl_->paused)
@@ -2084,23 +2230,26 @@ namespace blitzdj
     {
         Lock lock(impl_->mutex);
         impl_->normalize = enabled;
+        impl_->refreshGains();
+    }
 
-        if (impl_->current)
-        {
-            const auto found = impl_->analyses.find(impl_->current->track.id);
+    void LocalDJ::setTargetLoudness(double lufs)
+    {
+        Lock lock(impl_->mutex);
+        impl_->targetLoudness = Impl::clampTarget(lufs);
+        impl_->refreshGains();
+    }
 
-            if (found != impl_->analyses.end())
-            {
-                impl_->applyAnalysis(*impl_->current, found->second);
-            }
+    double LocalDJ::getTargetLoudness() const
+    {
+        Lock lock(impl_->mutex);
+        return impl_->targetLoudness;
+    }
 
-            if (!enabled)
-            {
-                impl_->current->gain = 1.0f;
-            }
-
-            impl_->current->apply(impl_->now());
-        }
+    float LocalDJ::getLimiterReduction() const
+    {
+        Lock lock(impl_->mutex);
+        return impl_->limiter ? impl_->limiter->reduction.load(std::memory_order_relaxed) : 1.0f;
     }
 
     bool LocalDJ::isNormalizeEnabled() const

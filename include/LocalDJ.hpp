@@ -38,7 +38,7 @@ namespace blitzdj
         bool trimSilence = true;
         bool limiter = true;
 
-        double targetLoudnessDb = -17.0;
+        double targetLoudnessDb = -14.0;
         float duckLevel = 0.3f;
 
         Equalizer equalizer;
@@ -118,6 +118,10 @@ namespace blitzdj
 
         void setNormalize(bool enabled);
         bool isNormalizeEnabled() const;
+
+        void setTargetLoudness(double lufs);
+        double getTargetLoudness() const;
+        float getLimiterReduction() const;
 
         std::optional<TrackAnalysis> getAnalysis(const std::string& trackId) const;
 

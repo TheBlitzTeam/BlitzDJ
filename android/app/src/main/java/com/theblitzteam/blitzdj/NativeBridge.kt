@@ -59,6 +59,7 @@ object NativeBridge {
     external fun voiceStatusJson(handle: Long): String
     external fun previewVoice(handle: Long): Boolean
     external fun setNormalize(handle: Long, enabled: Boolean)
+    external fun setTargetLoudness(handle: Long, lufs: Double)
 
     external fun lastError(handle: Long): String
 }
